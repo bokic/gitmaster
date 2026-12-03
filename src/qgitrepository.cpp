@@ -110,6 +110,7 @@ QGitRepository::QGitRepository(const QString &path, QWidget *parent)
 
     ui->treeWidget_staged->setHeaderHidden(true);
     ui->treeWidget_staged->setColumnCount(1);
+    ui->treeWidget_staged->setContextMenuPolicy(Qt::CustomContextMenu);
     ui->treeWidget_unstaged->setHeaderHidden(true);
     ui->treeWidget_unstaged->setColumnCount(1);
     ui->treeWidget_unstaged->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -2447,6 +2448,40 @@ void QGitRepository::on_treeWidget_pending_itemChanged(QTreeWidgetItem *item, in
     }
 }
 
+void QGitRepository::on_treeWidget_staged_itemDoubleClicked(QTreeWidgetItem *item, int column)
+{
+    Q_UNUSED(column);
+    if (!item) return;
+    const QString file = item->data(0, Qt::UserRole).toString();
+    if (file.isEmpty()) return;
+
+    emit repositoryUnstageFiles({file});
+}
+
+void QGitRepository::on_treeWidget_unstaged_itemDoubleClicked(QTreeWidgetItem *item, int column)
+{
+    Q_UNUSED(column);
+    if (!item) return;
+    const QString file = item->data(0, Qt::UserRole).toString();
+    if (file.isEmpty()) return;
+
+    emit repositoryStageFiles({file});
+}
+
+void QGitRepository::on_treeWidget_pending_itemDoubleClicked(QTreeWidgetItem *item, int column)
+{
+    Q_UNUSED(column);
+    if (!item) return;
+    const QString file = item->data(0, Qt::UserRole).toString();
+    if (file.isEmpty()) return;
+
+    if (item->checkState(0) == Qt::Checked) {
+        emit repositoryUnstageFiles({file});
+    } else {
+        emit repositoryStageFiles({file});
+    }
+}
+
 void QGitRepository::on_pushButton_commit_clicked()
 {
     ui->plainTextEdit_commitMessage->setEnabled(false);
@@ -2786,9 +2821,9 @@ void QGitRepository::on_treeWidget_pending_itemSelectionChanged()
     }
 }
 
-void QGitRepository::on_treeWidget_unstaged_customContextMenuRequested(const QPoint &pos)
+void QGitRepository::showFileStatusContextMenu(QGitFileStatusTreeWidget *treeWidget, const QPoint &pos)
 {
-    const auto &selected = ui->treeWidget_unstaged->selectedItems();
+    const auto &selected = treeWidget->selectedItems();
     QList<QTreeWidgetItem*> selectedFiles;
     for (auto item : selected) {
         if (!item->data(0, Qt::UserRole).toString().isEmpty()) {
@@ -2796,32 +2831,78 @@ void QGitRepository::on_treeWidget_unstaged_customContextMenuRequested(const QPo
         }
     }
 
+    const bool isStagedTree = (treeWidget == ui->treeWidget_staged);
+    const bool isPendingTree = (treeWidget == ui->treeWidget_pending);
+
+    if (isStagedTree && selectedFiles.isEmpty()) {
+        return;
+    }
+
     QMenu menu(this);
+    QAction *stageAction = nullptr;
+    QAction *unstageAction = nullptr;
     QAction *resolveAction = nullptr;
     QAction *discardAction = nullptr;
     QAction *ignoreAction = nullptr;
 
     if (!selectedFiles.isEmpty()) {
-        uint32_t status = selectedFiles.first()->data(0, Qt::UserRole + 1).toUInt();
-        bool hasConflict = (status & GIT_STATUS_CONFLICTED);
-        bool isUntracked = (status & GIT_STATUS_WT_NEW);
+        if (isStagedTree) {
+            unstageAction = menu.addAction(selectedFiles.size() == 1 ? tr("Unstage file") : tr("Unstage files"));
+        } else {
+            bool hasUnstaged = !isPendingTree;
+            bool hasStaged = false;
+            if (isPendingTree) {
+                for (auto item : selectedFiles) {
+                    const Qt::CheckState state = item->checkState(0);
+                    if (state != Qt::Checked) hasUnstaged = true;
+                    if (state != Qt::Unchecked) hasStaged = true;
+                }
+            }
+            if (hasUnstaged) {
+                stageAction = menu.addAction(selectedFiles.size() == 1 ? tr("Stage file") : tr("Stage files"));
+            }
+            if (hasStaged) {
+                unstageAction = menu.addAction(selectedFiles.size() == 1 ? tr("Unstage file") : tr("Unstage files"));
+            }
 
-        if (hasConflict) {
-            resolveAction = menu.addAction(tr("Resolve Conflicts..."));
-        }
-        discardAction = menu.addAction(tr("Discard changes"));
+            uint32_t status = selectedFiles.first()->data(0, Qt::UserRole + 1).toUInt();
+            bool hasConflict = (status & GIT_STATUS_CONFLICTED);
+            bool isUntracked = (status & GIT_STATUS_WT_NEW);
 
-        if (isUntracked && selectedFiles.size() == 1) {
+            if (hasConflict) {
+                resolveAction = menu.addAction(tr("Resolve Conflicts..."));
+            }
+            discardAction = menu.addAction(tr("Discard changes"));
+
+            if (isUntracked && selectedFiles.size() == 1) {
+                menu.addSeparator();
+                ignoreAction = menu.addAction(tr("Add to .gitignore..."));
+            }
             menu.addSeparator();
-            ignoreAction = menu.addAction(tr("Add to .gitignore..."));
         }
-        menu.addSeparator();
     }
 
-    QAction *cleanAction = menu.addAction(tr("Clean Working Directory..."));
+    QAction *cleanAction = isStagedTree ? nullptr : menu.addAction(tr("Clean Working Directory..."));
 
-    QAction *res = menu.exec(ui->treeWidget_unstaged->mapToGlobal(pos));
-    if (resolveAction && res == resolveAction) {
+    QAction *res = menu.exec(treeWidget->mapToGlobal(pos));
+    if (!res) {
+        return;
+    }
+
+    auto collectSelectedPaths = [&selectedFiles]() {
+        QStringList files;
+        files.reserve(selectedFiles.size());
+        for (auto item : selectedFiles) {
+            files << item->data(0, Qt::UserRole).toString();
+        }
+        return files;
+    };
+
+    if (stageAction && res == stageAction) {
+        emit repositoryStageFiles(collectSelectedPaths());
+    } else if (unstageAction && res == unstageAction) {
+        emit repositoryUnstageFiles(collectSelectedPaths());
+    } else if (resolveAction && res == resolveAction) {
         QGitConflictResolverDialog dlg(m_git, selectedFiles.first()->data(0, Qt::UserRole).toString(), this);
         if (dlg.exec() == QDialog::Accepted) {
             refreshData();
@@ -2831,11 +2912,7 @@ void QGitRepository::on_treeWidget_unstaged_customContextMenuRequested(const QPo
                                              tr("Are you sure you want to discard changes in the selected files? This operation cannot be undone."),
                                              QMessageBox::Yes | QMessageBox::No);
         if (confirm == QMessageBox::Yes) {
-            QStringList files;
-            for (auto item : selectedFiles) {
-                files << item->data(0, Qt::UserRole).toString();
-            }
-            emit repositoryDiscardFiles(files);
+            emit repositoryDiscardFiles(collectSelectedPaths());
         }
     } else if (ignoreAction && res == ignoreAction) {
         QString filePath = selectedFiles.first()->data(0, Qt::UserRole).toString();
@@ -2859,125 +2936,43 @@ void QGitRepository::on_treeWidget_unstaged_customContextMenuRequested(const QPo
                         file.seek(file.size());
                         QTextStream out(&file);
                         out << "\n";
-                      }
-                  }
-                  file.seek(file.size());
-                  QTextStream out(&file);
-                  out << pattern.trimmed() << "\n";
-                  file.close();
-                  refreshData();
-              } else {
-                  QMessageBox::critical(this, tr(".gitignore Error"),
-                                        tr("Could not open .gitignore for writing:\n%1").arg(gitignorePath));
-              }
-          }
-      } else if (res == cleanAction) {
-          QGitCleanDialog dlg(this);
-          if (dlg.exec() == QDialog::Accepted) {
-              emit statusMessage(tr("Cleaning working directory..."));
-              QGit::CleanOptions options = QGit::CleanOption::None;
-              if (dlg.removeIgnored()) options |= QGit::CleanOption::IncludeIgnored;
-              if (dlg.removeDirectories()) options |= QGit::CleanOption::RemoveDirectories;
-              emit repositoryClean(options);
-          }
-      }
+                    }
+                }
+                file.seek(file.size());
+                QTextStream out(&file);
+                out << pattern.trimmed() << "\n";
+                file.close();
+                refreshData();
+            } else {
+                QMessageBox::critical(this, tr(".gitignore Error"),
+                                      tr("Could not open .gitignore for writing:\n%1").arg(gitignorePath));
+            }
+        }
+    } else if (cleanAction && res == cleanAction) {
+        QGitCleanDialog dlg(this);
+        if (dlg.exec() == QDialog::Accepted) {
+            emit statusMessage(tr("Cleaning working directory..."));
+            QGit::CleanOptions options = QGit::CleanOption::None;
+            if (dlg.removeIgnored()) options |= QGit::CleanOption::IncludeIgnored;
+            if (dlg.removeDirectories()) options |= QGit::CleanOption::RemoveDirectories;
+            emit repositoryClean(options);
+        }
+    }
+}
+
+void QGitRepository::on_treeWidget_staged_customContextMenuRequested(const QPoint &pos)
+{
+    showFileStatusContextMenu(ui->treeWidget_staged, pos);
+}
+
+void QGitRepository::on_treeWidget_unstaged_customContextMenuRequested(const QPoint &pos)
+{
+    showFileStatusContextMenu(ui->treeWidget_unstaged, pos);
 }
 
 void QGitRepository::on_treeWidget_pending_customContextMenuRequested(const QPoint &pos)
 {
-    const auto &selected = ui->treeWidget_pending->selectedItems();
-    QList<QTreeWidgetItem*> selectedFiles;
-    for (auto item : selected) {
-        if (!item->data(0, Qt::UserRole).toString().isEmpty()) {
-            selectedFiles << item;
-        }
-    }
-
-    QMenu menu(this);
-    QAction *resolveAction = nullptr;
-    QAction *discardAction = nullptr;
-    QAction *ignoreAction = nullptr;
-
-    if (!selectedFiles.isEmpty()) {
-        uint32_t status = selectedFiles.first()->data(0, Qt::UserRole + 1).toUInt();
-        bool hasConflict = (status & GIT_STATUS_CONFLICTED);
-        bool isUntracked = (status & GIT_STATUS_WT_NEW);
-
-        if (hasConflict) {
-            resolveAction = menu.addAction(tr("Resolve Conflicts..."));
-        }
-        discardAction = menu.addAction(tr("Discard changes"));
-
-        if (isUntracked && selectedFiles.size() == 1) {
-            menu.addSeparator();
-            ignoreAction = menu.addAction(tr("Add to .gitignore..."));
-        }
-        menu.addSeparator();
-    }
-
-    QAction *cleanAction = menu.addAction(tr("Clean Working Directory..."));
-
-    QAction *res = menu.exec(ui->treeWidget_pending->mapToGlobal(pos));
-    if (resolveAction && res == resolveAction) {
-        QGitConflictResolverDialog dlg(m_git, selectedFiles.first()->data(0, Qt::UserRole).toString(), this);
-        if (dlg.exec() == QDialog::Accepted) {
-            refreshData();
-        }
-    } else if (discardAction && res == discardAction) {
-        auto confirm = QMessageBox::question(this, tr("Discard changes"),
-                                             tr("Are you sure you want to discard changes in the selected files? This operation cannot be undone."),
-                                             QMessageBox::Yes | QMessageBox::No);
-        if (confirm == QMessageBox::Yes) {
-            QStringList files;
-            for (auto item : selectedFiles) {
-                files << item->data(0, Qt::UserRole).toString();
-            }
-            emit repositoryDiscardFiles(files);
-        }
-    } else if (ignoreAction && res == ignoreAction) {
-        QString filePath = selectedFiles.first()->data(0, Qt::UserRole).toString();
-        bool ok = false;
-        QString pattern = QInputDialog::getText(
-            this,
-            tr("Add to .gitignore"),
-            tr("Pattern to ignore:"),
-            QLineEdit::Normal,
-            filePath,
-            &ok);
-        if (ok && !pattern.trimmed().isEmpty()) {
-            QString gitignorePath = m_path + "/.gitignore";
-            QFile file(gitignorePath);
-            if (file.open(QIODevice::ReadWrite | QIODevice::Text)) {
-                if (file.size() > 0) {
-                    file.seek(file.size() - 1);
-                    char lastChar;
-                    file.getChar(&lastChar);
-                    if (lastChar != '\n') {
-                        file.seek(file.size());
-                        QTextStream out(&file);
-                        out << "\n";
-                      }
-                  }
-                  file.seek(file.size());
-                  QTextStream out(&file);
-                  out << pattern.trimmed() << "\n";
-                  file.close();
-                  refreshData();
-              } else {
-                  QMessageBox::critical(this, tr(".gitignore Error"),
-                                        tr("Could not open .gitignore for writing:\n%1").arg(gitignorePath));
-              }
-          }
-      } else if (res == cleanAction) {
-          QGitCleanDialog dlg(this);
-          if (dlg.exec() == QDialog::Accepted) {
-              emit statusMessage(tr("Cleaning working directory..."));
-              QGit::CleanOptions options = QGit::CleanOption::None;
-              if (dlg.removeIgnored()) options |= QGit::CleanOption::IncludeIgnored;
-              if (dlg.removeDirectories()) options |= QGit::CleanOption::RemoveDirectories;
-              emit repositoryClean(options);
-          }
-      }
+    showFileStatusContextMenu(ui->treeWidget_pending, pos);
 }
 
 void QGitRepository::on_commit_diff_customContextMenuRequested(const QPoint &pos)

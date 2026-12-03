@@ -22,6 +22,7 @@ class QGitRepository;
 }
 
 class QComboBoxGitDiffOptions;
+class QGitFileStatusTreeWidget;
 
 class QGitRepository : public QWidget
 {
@@ -188,16 +189,20 @@ private slots:
     void on_checkBox_amendCommit_clicked(bool checked);
     void on_treeWidget_staged_itemChanged(QTreeWidgetItem *item, int column);
     void on_treeWidget_unstaged_itemChanged(QTreeWidgetItem *item, int column);
+    void on_treeWidget_staged_itemDoubleClicked(QTreeWidgetItem *item, int column);
+    void on_treeWidget_unstaged_itemDoubleClicked(QTreeWidgetItem *item, int column);
     void on_pushButton_commit_clicked();
     void on_pushButton_commitCancel_clicked();
     void on_plainTextEdit_commitMessage_focus();
     void on_logHistory_files_itemSelectionChanged();
     void on_logHistory_files_customContextMenuRequested(const QPoint &pos);
     void on_treeWidget_staged_itemSelectionChanged();
+    void on_treeWidget_staged_customContextMenuRequested(const QPoint &pos);
     void on_treeWidget_unstaged_itemSelectionChanged();
     void on_treeWidget_unstaged_customContextMenuRequested(const QPoint &pos);
     void on_checkBox_PendingFiles_clicked();
     void on_treeWidget_pending_itemChanged(QTreeWidgetItem *item, int column);
+    void on_treeWidget_pending_itemDoubleClicked(QTreeWidgetItem *item, int column);
     void on_treeWidget_pending_itemSelectionChanged();
     void on_treeWidget_pending_customContextMenuRequested(const QPoint &pos);
     void on_comboBox_gitViewOptions_activated(int index);
@@ -251,6 +256,7 @@ private:
     void endRepoRefreshOp(const QGitError &error, const QString &errorPrefix);
     void activateCommitOperation(bool activate);
     void fetchRepositoryChangedFiles();
+    void showFileStatusContextMenu(QGitFileStatusTreeWidget *treeWidget, const QPoint &pos);
     Ui::QGitRepository *ui = nullptr;
     QNetworkAccessManager m_networkManager;
     QString m_path;
