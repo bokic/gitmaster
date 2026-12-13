@@ -458,6 +458,8 @@ void QGitRepository::gitFlowDialog()
 
 void QGitRepository::commit()
 {
+    m_pendingSelectCommitHash.clear();
+
     if (m_inSearchMode)
     {
         exitSearchMode();
@@ -1082,6 +1084,7 @@ QGit *QGitRepository::git() const
 void QGitRepository::navigateToCommit(const QString &hash)
 {
     if (hash.isEmpty()) return;
+    m_pendingSelectCommitHash.clear();
     if (m_inSearchMode)
     {
         exitSearchMode();
@@ -1289,6 +1292,11 @@ void QGitRepository::updateUncommittedChangesRow()
     const bool uncommittedWasSelected = wasShowing && (prevRow == 0);
 
     ui->logHistory_commits->setUncommittedChanges(shouldShow, m_uncommittedFilesCount);
+
+    if (!m_pendingSelectCommitHash.isEmpty())
+    {
+        return;
+    }
 
     if (!m_initialSelectionDone && shouldShow)
     {
@@ -1522,6 +1530,10 @@ void QGitRepository::repositoryCommitReply(const QString &commit_id, const QGitE
     // a commit was created so Log / History incrementally diffs from HEAD.
     if (!commit_id.isEmpty()) {
         m_logCommitsDirty = true;
+        m_pendingSelectCommitHash = commit_id;
+        m_forceFileStatusPanel = false;
+        m_headCommitId = commit_id;
+        ui->logHistory_commits->setHeadCommitId(m_headCommitId);
         if (ui->logHistory_commits->commitCount() == 0) {
             m_allCommitsLoaded = false;
         }
@@ -1589,20 +1601,45 @@ void QGitRepository::repositoryGetCommitsReply(const QList<QGitCommit> &commits,
 
     endRepoRefreshOp(error, tr("Error loading commits"));
 
-    if (!m_initialSelectionDone && m_uncommittedStatusKnown && ui->logHistory_commits->rowCount() > 0 && !m_forceFileStatusPanel)
+    bool handledPendingCommitSelection = false;
+    if (!m_pendingSelectCommitHash.isEmpty())
     {
-        m_initialSelectionDone = true;
-        ui->logHistory_commits->selectRow(0);
-        updateBottomPanelForCurrentRow();
+        const QString targetHash = std::exchange(m_pendingSelectCommitHash, QString());
+        const int prevRow = ui->logHistory_commits->currentRow();
+        if (ui->logHistory_commits->selectCommit(targetHash))
+        {
+            handledPendingCommitSelection = true;
+            m_initialSelectionDone = true;
+            if (ui->logHistory_commits->currentRow() == prevRow)
+            {
+                updateBottomPanelForCurrentRow();
+            }
+        }
+        else if (error.errorCode() == 0 && !m_allCommitsLoaded)
+        {
+            m_searchingCommitHash = targetHash;
+            fetchCommits();
+            emit statusMessage(tr("Searching for commit %1...").arg(targetHash.left(10)));
+        }
     }
-    else if (ui->logHistory_commits->currentRow() < 0 && ui->logHistory_commits->rowCount() > 0 && !m_forceFileStatusPanel)
+
+    if (!handledPendingCommitSelection)
     {
-        ui->logHistory_commits->selectRow(0);
-        updateBottomPanelForCurrentRow();
-    }
-    else if (wasRefreshing)
-    {
-        updateBottomPanelForCurrentRow();
+        if (!m_initialSelectionDone && m_uncommittedStatusKnown && ui->logHistory_commits->rowCount() > 0 && !m_forceFileStatusPanel)
+        {
+            m_initialSelectionDone = true;
+            ui->logHistory_commits->selectRow(0);
+            updateBottomPanelForCurrentRow();
+        }
+        else if (ui->logHistory_commits->currentRow() < 0 && ui->logHistory_commits->rowCount() > 0 && !m_forceFileStatusPanel)
+        {
+            ui->logHistory_commits->selectRow(0);
+            updateBottomPanelForCurrentRow();
+        }
+        else if (wasRefreshing)
+        {
+            updateBottomPanelForCurrentRow();
+        }
     }
 
     if (!m_searchingCommitHash.isEmpty())
@@ -3735,6 +3772,7 @@ void QGitRepository::startCommitSearch()
     m_searchingCommits = true;
     m_refreshingSearch = false;
     m_pendingSearchCommits.clear();
+    m_pendingSelectCommitHash.clear();
     m_forceFileStatusPanel = false;
 
     ui->lineEdit_search->setEnabled(false);
@@ -3825,10 +3863,23 @@ void QGitRepository::onSearchFinished()
         m_refreshingSearch = false;
         ui->logHistory_commits->syncCommits(m_pendingSearchCommits);
         m_pendingSearchCommits.clear();
-        if (ui->logHistory_commits->currentRow() < 0 && ui->logHistory_commits->rowCount() > 0) {
-            ui->logHistory_commits->selectRow(0);
+        bool handledPendingCommitSelection = false;
+        if (!m_pendingSelectCommitHash.isEmpty()) {
+            const QString targetHash = std::exchange(m_pendingSelectCommitHash, QString());
+            const int prevRow = ui->logHistory_commits->currentRow();
+            if (ui->logHistory_commits->selectCommit(targetHash)) {
+                handledPendingCommitSelection = true;
+                if (ui->logHistory_commits->currentRow() == prevRow) {
+                    updateBottomPanelForCurrentRow();
+                }
+            }
         }
-        updateBottomPanelForCurrentRow();
+        if (!handledPendingCommitSelection) {
+            if (ui->logHistory_commits->currentRow() < 0 && ui->logHistory_commits->rowCount() > 0) {
+                ui->logHistory_commits->selectRow(0);
+            }
+            updateBottomPanelForCurrentRow();
+        }
         endRepoRefreshOp(QGitError(), QString());
         return;
     }

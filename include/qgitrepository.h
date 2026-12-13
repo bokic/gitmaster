@@ -283,6 +283,7 @@ private:
     QIcon m_iconSubmodule;
     QIcon m_iconWorktree;
     QString m_searchingCommitHash;
+    QString m_pendingSelectCommitHash;
     QString m_draftCommitMessage;
     bool m_stageingFiles = true;
     bool m_searchingCommits = false;
