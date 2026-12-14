@@ -11,6 +11,7 @@
 #include <iostream>
 
 #include "qgit.h"
+#include "qgitdifflinealign.h"
 #include "qgiterror.h"
 
 namespace {
@@ -259,6 +260,181 @@ void testCleanSkipsSymlinksAndNestedRepos()
     CHECK(QDir(nestedRepo + "/.git").exists());
 }
 
+void testDiffLineAlignmentAndInlineRanges()
+{
+    // 1. Inserted line before modified line
+    {
+        const QVector<QByteArray> del = {"    foo(a);\n"};
+        const QVector<QByteArray> add = {"    bar();\n", "    foo(a, b);\n"};
+        const auto pairs = QGitDiffLineAlign::alignChangeBlock(del, add);
+        CHECK(pairs.size() == 1);
+        CHECK((pairs[0] == std::pair<int, int>{0, 1}));
+
+        const QByteArray delStripped = QGitDiffLineAlign::stripLineEnding(del[0]);
+        const QByteArray addStripped = QGitDiffLineAlign::stripLineEnding(add[1]);
+        const auto ranges = QGitDiffLineAlign::computeChangedRanges(delStripped, addStripped, false);
+        CHECK(ranges.size() == 1);
+        CHECK(addStripped.mid(ranges[0].start, ranges[0].length) == ", b");
+    }
+
+    // 2. Deleted line between two modified lines
+    {
+        const QVector<QByteArray> del = {"    foo(a);\n", "    removed();\n", "    baz(x);\n"};
+        const QVector<QByteArray> add = {"    foo(a, b);\n", "    baz(x, y);\n"};
+        const auto pairs = QGitDiffLineAlign::alignChangeBlock(del, add);
+        CHECK(pairs.size() == 2);
+        CHECK((pairs[0] == std::pair<int, int>{0, 0}));
+        CHECK((pairs[1] == std::pair<int, int>{2, 1}));
+    }
+
+    // 3. Indentation change does not mis-pair
+    {
+        const QVector<QByteArray> del = {"            foo();\n"};
+        const QVector<QByteArray> add = {"            bar();\n", "    foo(1);\n"};
+        const auto pairs = QGitDiffLineAlign::alignChangeBlock(del, add);
+        CHECK(pairs.size() == 1);
+        CHECK((pairs[0] == std::pair<int, int>{0, 1}));
+    }
+
+    // 4. LHS subject identifier tie-breaking
+    {
+        const QVector<QByteArray> del = {"    m_a = true;\n"};
+        const QVector<QByteArray> add = {"    m_b = true;\n", "    m_a = false;\n"};
+        const auto pairs = QGitDiffLineAlign::alignChangeBlock(del, add);
+        CHECK(pairs.size() == 1);
+        CHECK((pairs[0] == std::pair<int, int>{0, 1}));
+    }
+    {
+        const QVector<QByteArray> del = {"    return x;\n"};
+        const QVector<QByteArray> add = {"    return h;\n", "    return x * 2;\n"};
+        const auto pairs = QGitDiffLineAlign::alignChangeBlock(del, add);
+        CHECK(pairs.size() == 1);
+        CHECK((pairs[0] == std::pair<int, int>{0, 1}));
+    }
+
+    // 5. Unrelated replacement stays unpaired
+    {
+        const QVector<QByteArray> del = {"return 0;\n"};
+        const QVector<QByteArray> add = {"std::cout << \"hello world\" << std::endl;\n"};
+        const auto pairs = QGitDiffLineAlign::alignChangeBlock(del, add);
+        CHECK(pairs.isEmpty());
+    }
+
+    // 6. Long >250-char line with 4-byte UTF-8 emoji and small middle edit
+    {
+        const QByteArray prefix = QByteArray(140, 'a') + "\xF0\x9F\x9A\x80";
+        const QByteArray suffix = QByteArray(140, 'z');
+        const QByteArray oldLine = prefix + "old" + suffix;
+        const QByteArray newLine = prefix + "new" + suffix;
+
+        const auto ranges = QGitDiffLineAlign::computeChangedRanges(oldLine, newLine, false);
+        CHECK(ranges.size() == 1);
+        CHECK(ranges[0].start == static_cast<int>(prefix.size()));
+        CHECK(ranges[0].length == 3);
+        CHECK(newLine.mid(ranges[0].start, ranges[0].length) == "new");
+    }
+}
+
+void testCommitDiffContentHunkAlignment()
+{
+    QTemporaryDir tmpRoot;
+    CHECK(tmpRoot.isValid());
+    const QString repoPath = tmpRoot.filePath("repo");
+    initRepoWithCommit(repoPath);
+
+    writeFile(repoPath + "/code.cpp",
+              "void foo() {\n"
+              "    if (a) {\n"
+              "        doA();\n"
+              "    }\n"
+              "}\n"
+              "\n"
+              "void bar() {\n"
+              "    if (b) {\n"
+              "        doB();\n"
+              "    }\n"
+              "}\n");
+
+    git_repository *repo = nullptr;
+    CHECK(git_repository_open(&repo, repoPath.toUtf8().constData()) == 0);
+    git_index *idx = nullptr;
+    CHECK(git_repository_index(&idx, repo) == 0);
+    CHECK(git_index_add_bypath(idx, "code.cpp") == 0);
+    CHECK(git_index_write(idx) == 0);
+    git_oid treeId;
+    CHECK(git_index_write_tree(&treeId, idx) == 0);
+    git_index_free(idx);
+    git_tree *tree = nullptr;
+    CHECK(git_tree_lookup(&tree, repo, &treeId) == 0);
+    git_signature *sig = nullptr;
+    CHECK(git_signature_now(&sig, "Test User", "test@example.com") == 0);
+    git_oid headOid;
+    CHECK(git_reference_name_to_id(&headOid, repo, "HEAD") == 0);
+    git_commit *parent = nullptr;
+    CHECK(git_commit_lookup(&parent, repo, &headOid) == 0);
+    git_oid c1;
+    CHECK(git_commit_create_v(&c1, repo, "HEAD", sig, sig, nullptr, "Add code.cpp", tree, 1, parent) == 0);
+    git_commit_free(parent);
+    git_tree_free(tree);
+
+    writeFile(repoPath + "/code.cpp",
+              "void foo() {\n"
+              "    if (a) {\n"
+              "        doA();\n"
+              "    }\n"
+              "    if (extra) {\n"
+              "        doExtra();\n"
+              "    }\n"
+              "}\n"
+              "\n"
+              "void bar() {\n"
+              "    if (b) {\n"
+              "        doB();\n"
+              "    }\n"
+              "}\n");
+
+    CHECK(git_repository_index(&idx, repo) == 0);
+    CHECK(git_index_add_bypath(idx, "code.cpp") == 0);
+    CHECK(git_index_write(idx) == 0);
+    CHECK(git_index_write_tree(&treeId, idx) == 0);
+    git_index_free(idx);
+    CHECK(git_tree_lookup(&tree, repo, &treeId) == 0);
+    CHECK(git_commit_lookup(&parent, repo, &c1) == 0);
+    git_oid c2;
+    CHECK(git_commit_create_v(&c2, repo, "HEAD", sig, sig, nullptr, "Add extra block", tree, 1, parent) == 0);
+    git_commit_free(parent);
+    git_signature_free(sig);
+    git_tree_free(tree);
+    git_repository_free(repo);
+
+    char c1Str[GIT_OID_HEXSZ + 1] = {0};
+    char c2Str[GIT_OID_HEXSZ + 1] = {0};
+    git_oid_tostr(c1Str, sizeof(c1Str), &c1);
+    git_oid_tostr(c2Str, sizeof(c2Str), &c2);
+
+    QGit git;
+    git.setPath(QDir(repoPath));
+    QList<QGitDiffFile> diffFiles;
+    QGitError diffErr;
+    QObject::connect(&git, &QGit::commitDiffContentReply,
+                     [&](const QString &, const QString &, const QList<QGitDiffFile> &files, const QGitError &e) {
+                         diffFiles = files;
+                         diffErr = e;
+                     });
+    git.commitDiffContent(QString::fromLatin1(c1Str), QString::fromLatin1(c2Str), {"code.cpp"}, 3, false);
+
+    CHECK(!diffErr.hasError());
+    CHECK(diffFiles.size() == 1);
+    CHECK(!diffFiles[0].hunks().isEmpty());
+    const auto &lines = diffFiles[0].hunks()[0].lines();
+    bool sawAddedExtra = false;
+    for (const auto &l : lines) {
+        if (l.origin() == '+' && l.content().contains("if (extra)"))
+            sawAddedExtra = true;
+    }
+    CHECK(sawAddedExtra);
+}
+
 } // namespace
 
 int main(int argc, char *argv[])
@@ -277,6 +453,8 @@ int main(int argc, char *argv[])
     runTest("testStashAddressingByIndex", testStashAddressingByIndex);
     runTest("testArchiveExportZipAndTar", testArchiveExportZipAndTar);
     runTest("testCleanSkipsSymlinksAndNestedRepos", testCleanSkipsSymlinksAndNestedRepos);
+    runTest("testDiffLineAlignmentAndInlineRanges", testDiffLineAlignmentAndInlineRanges);
+    runTest("testCommitDiffContentHunkAlignment", testCommitDiffContentHunkAlignment);
 
     git_libgit2_shutdown();
     return g_failures == 0 ? 0 : 1;

@@ -138,6 +138,7 @@ set(PROJECT_HEADERS
     include/qgit/qgitdifffileitem.h
     include/qgit/qgitdiffhunk.h
     include/qgit/qgitdiffline.h
+    include/qgit/qgitdifflinealign.h
     include/qgit/qgiterror.h
     include/qgit/qgitsignature.h
     include/qgit/qgitworktree.h
@@ -202,6 +203,7 @@ set(PROJECT_SOURCES
     src/qgit/qgitdifffileitem.cpp
     src/qgit/qgitdiffhunk.cpp
     src/qgit/qgitdiffline.cpp
+    src/qgit/qgitdifflinealign.cpp
     src/qgit/qgiterror.cpp
     src/qgit/qgitsignature.cpp
     src/qgit/qgitworktree.cpp
@@ -356,6 +358,7 @@ set(QGIT_CORE_SOURCES
     src/qgit/qgitdifffileitem.cpp
     src/qgit/qgitdiffhunk.cpp
     src/qgit/qgitdiffline.cpp
+    src/qgit/qgitdifflinealign.cpp
     src/qgit/qgiterror.cpp
     src/qgit/qgitsignature.cpp
     src/qgit/qgittag.cpp

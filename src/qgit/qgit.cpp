@@ -4981,6 +4981,7 @@ void QGit::commitDiff(const QString &commitId, bool ignoreWhitespace)
             git_diff_options options;
             memset(&options, 0, sizeof(options));
             options.version = GIT_DIFF_OPTIONS_VERSION;
+            options.flags = GIT_DIFF_INDENT_HEURISTIC | GIT_DIFF_PATIENCE;
             if (ignoreWhitespace) options.flags |= GIT_DIFF_IGNORE_WHITESPACE;
 
             GitDiff diff;
@@ -5093,7 +5094,8 @@ void QGit::commitDiffContent(const QString &first, const QString &second, const 
             git_diff_options options;
             memset(&options, 0, sizeof(options));
             options.version = GIT_DIFF_OPTIONS_VERSION;
-            options.flags = GIT_DIFF_INCLUDE_UNTRACKED | GIT_DIFF_SHOW_UNTRACKED_CONTENT;
+            options.flags = GIT_DIFF_INCLUDE_UNTRACKED | GIT_DIFF_SHOW_UNTRACKED_CONTENT
+                          | GIT_DIFF_INDENT_HEURISTIC | GIT_DIFF_PATIENCE;
             if (ignoreWhitespace) options.flags |= GIT_DIFF_IGNORE_WHITESPACE;
             options.context_lines = context_lines;
             options.pathspec = pathspec;
@@ -5110,7 +5112,9 @@ void QGit::commitDiffContent(const QString &first, const QString &second, const 
 
             memset(&options, 0, sizeof(options));
             options.version = GIT_DIFF_OPTIONS_VERSION;
-            options.flags = GIT_DIFF_INCLUDE_UNTRACKED | GIT_DIFF_RECURSE_UNTRACKED_DIRS | GIT_DIFF_SHOW_UNTRACKED_CONTENT;
+            options.flags = GIT_DIFF_INCLUDE_UNTRACKED | GIT_DIFF_RECURSE_UNTRACKED_DIRS
+                          | GIT_DIFF_SHOW_UNTRACKED_CONTENT
+                          | GIT_DIFF_INDENT_HEURISTIC | GIT_DIFF_PATIENCE;
             if (ignoreWhitespace) options.flags |= GIT_DIFF_IGNORE_WHITESPACE;
             options.context_lines = context_lines;
             options.pathspec = pathspec;
@@ -5126,6 +5130,7 @@ void QGit::commitDiffContent(const QString &first, const QString &second, const 
             git_diff_options options;
             memset(&options, 0, sizeof(options));
             options.version = GIT_DIFF_OPTIONS_VERSION;
+            options.flags = GIT_DIFF_INDENT_HEURISTIC | GIT_DIFF_PATIENCE;
             if (ignoreWhitespace) options.flags |= GIT_DIFF_IGNORE_WHITESPACE;
             options.context_lines = context_lines;
             options.pathspec = pathspec;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "qgitdiffwidget.h"
+#include "qgitdifflinealign.h"
 
 #include <QStyleOptionFocusRect>
 #include <QStylePainter>
@@ -143,15 +144,6 @@ void drawHoverOverlay(QPainter &painter, const QRect &rect, const DiffThemeColor
 
 } // namespace
 
-
-// A single highlighted segment within a diff line (character or word range)
-struct QGitDiffInlineRange
-{
-    int start = 0; // byte offset in the UTF-8 content
-    int length = 0;
-    int charStart = 0;
-    int charLength = 0;
-};
 
 class QGitDiffWidgetPrivateLine
 {
@@ -443,102 +435,6 @@ static void drawLineContent(
 }
 
 
-// ---------------------------------------------------------------------------
-// Inline diff helpers
-// ---------------------------------------------------------------------------
-
-// Split a UTF-8 byte array into tokens.
-// In CharacterLevel mode, each token is a single Unicode character (QChar).
-// In WordLevel mode, tokens are whitespace-separated words, with whitespace
-// runs kept as their own tokens so positions map back to source indices.
-static QVector<QByteArray> splitTokens(const QByteArray &text, bool wordLevel)
-{
-    QVector<QByteArray> tokens;
-    if (wordLevel)
-    {
-        int i = 0;
-        while (i < text.size())
-        {
-            bool ws = (text[i] == ' ' || text[i] == '\t');
-            int start = i;
-            while (i < text.size() && (text[i] == ' ' || text[i] == '\t') == ws)
-                ++i;
-            tokens.append(text.mid(start, i - start));
-        }
-    }
-    else
-    {
-        // Character level: split by Unicode code points
-        QString str = QString::fromUtf8(text);
-        for (const QChar &ch : str)
-        {
-            tokens.append(QString(ch).toUtf8());
-        }
-    }
-    return tokens;
-}
-
-// Compute LCS length table and back-trace the diff.
-// Returns ranges in `b` that are *changed* (not in common with `a`).
-static QVector<QGitDiffInlineRange> computeChangedRanges(const QByteArray &a, const QByteArray &b, bool wordLevel)
-{
-    QVector<QByteArray> ta = splitTokens(a, wordLevel);
-    QVector<QByteArray> tb = splitTokens(b, wordLevel);
-
-    int m = static_cast<int>(ta.size());
-    int n = static_cast<int>(tb.size());
-
-    // Limit to prevent O(m*n) blowup on huge lines
-    if (m > 200 || n > 200)
-    {
-        // Highlight entire line as changed
-        QGitDiffInlineRange r;
-        r.start = 0;
-        r.length = static_cast<int>(b.size());
-        return {r};
-    }
-
-    // Build LCS table
-    QVector<QVector<int>> dp(m + 1, QVector<int>(n + 1, 0));
-    for (int i = 1; i <= m; ++i)
-        for (int j = 1; j <= n; ++j)
-            dp[i][j] = (ta[i-1] == tb[j-1]) ? dp[i-1][j-1] + 1
-                                              : std::max(dp[i-1][j], dp[i][j-1]);
-
-    // Back-trace to find which tokens in b are changed (i.e., not matched)
-    QVector<bool> matched(n, false);
-    int i = m, j = n;
-    while (i > 0 && j > 0)
-    {
-        if (ta[i-1] == tb[j-1]) { matched[j-1] = true; --i; --j; }
-        else if (dp[i-1][j] >= dp[i][j-1]) --i;
-        else --j;
-    }
-
-    // Convert token indices to byte offsets in b
-    QVector<QGitDiffInlineRange> ranges;
-    int bytePos = 0;
-    for (int k = 0; k < n; ++k)
-    {
-        int tokenLen = static_cast<int>(tb[k].size());
-        if (!matched[k])
-        {
-            // Merge with previous range if adjacent
-            if (!ranges.isEmpty() && ranges.last().start + ranges.last().length == bytePos)
-                ranges.last().length += tokenLen;
-            else
-            {
-                QGitDiffInlineRange r;
-                r.start = bytePos;
-                r.length = tokenLen;
-                ranges.append(r);
-            }
-        }
-        bytePos += tokenLen;
-    }
-    return ranges;
-}
-
 void QGitDiffWidget::refresh()
 {
     if (!m_requestedFiles.isEmpty())
@@ -828,127 +724,140 @@ void QGitDiffWidget::responseGitDiff(const QString &first, const QString &second
             }
 
             // ---------------------------------------------------------------
-            // Inline diff: pair adjacent deleted/added lines and compute
-            // character- or word-level diff ranges.
+            // Inline diff & Side-by-side pairing via similarity-based
+            // monotonic DP alignment.
             // ---------------------------------------------------------------
-            if (m_inlineDiffMode != InlineDiffMode::Off)
+            if (m_inlineDiffMode != InlineDiffMode::Off || isSideBySide)
             {
-                bool wordLevel = (m_inlineDiffMode == InlineDiffMode::WordLevel);
-                int nLines = static_cast<int>(hunk.lines.size());
-                int li = 0;
-                while (li < nLines)
-                {
-                    // Collect a run of '-' lines followed immediately by '+' lines
-                    int delStart = li;
-                    while (li < nLines && hunk.lines[li].origin == '-') ++li;
-                    int delEnd = li; // exclusive
-
-                    int addStart = li;
-                    while (li < nLines && hunk.lines[li].origin == '+') ++li;
-                    int addEnd = li; // exclusive
-
-                    int delCount = delEnd - delStart;
-                    int addCount = addEnd - addStart;
-
-                    if (delCount > 0 && addCount > 0)
-                    {
-                        // Pair them up 1-to-1; remaining unpaired lines get full-line highlight
-                        int pairs = std::min(delCount, addCount);
-                        for (int p = 0; p < pairs; ++p)
-                        {
-                            auto &delLine = hunk.lines[delStart + p];
-                            auto &addLine = hunk.lines[addStart + p];
-
-                            // Strip trailing newline for comparison
-                            QByteArray delContent = delLine.content;
-                            QByteArray addContent = addLine.content;
-                            while (!delContent.isEmpty() && (delContent.back() == '\n' || delContent.back() == '\r'))
-                                delContent.chop(1);
-                            while (!addContent.isEmpty() && (addContent.back() == '\n' || addContent.back() == '\r'))
-                                addContent.chop(1);
-
-                            delLine.inlineRanges = computeChangedRanges(addContent, delContent, wordLevel);
-                            addLine.inlineRanges = computeChangedRanges(delContent, addContent, wordLevel);
-
-                            auto updateCharOffsets = [](QGitDiffWidgetPrivateLine &l) {
-                                for (qsizetype r = 0; r < l.inlineRanges.size(); ++r) {
-                                    auto &range = l.inlineRanges[r];
-                                    int charStart = 0;
-                                    int charLength = 0;
-                                    for (qsizetype i = 0; i < l.chars.size(); ++i) {
-                                        if (l.chars[i].byteOffset < range.start)
-                                            charStart = static_cast<int>(i + 1);
-                                        if (l.chars[i].byteOffset >= range.start &&
-                                            l.chars[i].byteOffset < range.start + range.length)
-                                        {
-                                            charLength++;
-                                        }
-                                    }
-                                    range.charStart = charStart;
-                                    range.charLength = charLength;
-                                }
-                            };
-                            updateCharOffsets(delLine);
-                            updateCharOffsets(addLine);
-                        }
-                    }
-
-                    if (delEnd == addEnd && delEnd == li) ++li; // context line, skip
-                }
-            }
-
-            // ---------------------------------------------------------------
-            // Side-by-side pairing: group deletion chunks and addition chunks
-            // ---------------------------------------------------------------
-            if (isSideBySide)
-            {
-                int nLines = static_cast<int>(hunk.lines.size());
+                const bool wordLevel = (m_inlineDiffMode == InlineDiffMode::WordLevel);
+                const int nLines = static_cast<int>(hunk.lines.size());
                 int li = 0;
                 int sideRowY = y + file_h + hunkHeaderHeight;
 
+                auto updateCharOffsets = [](QGitDiffWidgetPrivateLine &targetLine) {
+                    for (qsizetype r = 0; r < targetLine.inlineRanges.size(); ++r) {
+                        auto &range = targetLine.inlineRanges[r];
+                        int charStart = 0;
+                        int charLength = 0;
+                        for (qsizetype ci = 0; ci < targetLine.chars.size(); ++ci) {
+                            if (targetLine.chars[ci].byteOffset < range.start)
+                                charStart = static_cast<int>(ci + 1);
+                            if (targetLine.chars[ci].byteOffset >= range.start &&
+                                targetLine.chars[ci].byteOffset < range.start + range.length)
+                            {
+                                charLength++;
+                            }
+                        }
+                        range.charStart = charStart;
+                        range.charLength = charLength;
+                    }
+                };
+
+                auto emitSideRow = [&](int oldIdx, int newIdx) {
+                    QGitDiffWidgetPrivateSideRow sRow;
+                    sRow.oldLineIdx = oldIdx;
+                    sRow.newLineIdx = newIdx;
+                    sRow.rect = QRect(leftMargin, sideRowY, totalDiffWidth, lineHeight);
+                    sRow.leftRect = QRect(leftMargin, sideRowY, sidePanelWidth, lineHeight);
+                    sRow.rightRect = QRect(leftMargin + sidePanelWidth + 1, sideRowY, sidePanelWidth, lineHeight);
+                    hunk.sideRows.push_back(sRow);
+                    sideRowY += lineHeight;
+                };
+
                 while (li < nLines)
                 {
-                    if (hunk.lines[li].origin == ' ')
+                    const char origin = hunk.lines[li].origin;
+                    if (origin != '-' && origin != '+')
                     {
-                        QGitDiffWidgetPrivateSideRow sRow;
-                        sRow.oldLineIdx = li;
-                        sRow.newLineIdx = li;
-                        sRow.rect = QRect(leftMargin, sideRowY, totalDiffWidth, lineHeight);
-                        sRow.leftRect = QRect(leftMargin, sideRowY, sidePanelWidth, lineHeight);
-                        sRow.rightRect = QRect(leftMargin + sidePanelWidth + 1, sideRowY, sidePanelWidth, lineHeight);
-                        hunk.sideRows.push_back(sRow);
-                        sideRowY += lineHeight;
+                        if (isSideBySide)
+                        {
+                            if (origin == '<')
+                                emitSideRow(-1, li);
+                            else if (origin == '>')
+                                emitSideRow(li, -1);
+                            else
+                                emitSideRow(li, li);
+                        }
+                        ++li;
+                        continue;
+                    }
+
+                    QVector<int> delIndices;
+                    QVector<int> addIndices;
+                    while (li < nLines && (hunk.lines[li].origin == '-' || hunk.lines[li].origin == '+'))
+                    {
+                        if (hunk.lines[li].origin == '-')
+                            delIndices.append(li);
+                        else
+                            addIndices.append(li);
                         ++li;
                     }
-                    else
+
+                    QVector<std::pair<int, int>> matchedAnchors;
+                    if (!delIndices.isEmpty() && !addIndices.isEmpty())
                     {
-                        int delStart = li;
-                        while (li < nLines && hunk.lines[li].origin == '-') ++li;
-                        int delEnd = li;
+                        QVector<QByteArray> delContents;
+                        delContents.reserve(delIndices.size());
+                        for (int idx : delIndices)
+                            delContents.append(hunk.lines[idx].content);
 
-                        int addStart = li;
-                        while (li < nLines && hunk.lines[li].origin == '+') ++li;
-                        int addEnd = li;
+                        QVector<QByteArray> addContents;
+                        addContents.reserve(addIndices.size());
+                        for (int idx : addIndices)
+                            addContents.append(hunk.lines[idx].content);
 
-                        int delCount = delEnd - delStart;
-                        int addCount = addEnd - addStart;
-                        int maxCount = std::max(delCount, addCount);
+                        matchedAnchors = QGitDiffLineAlign::alignChangeBlock(delContents, addContents);
 
-                        for (int k = 0; k < maxCount; ++k)
+                        if (m_inlineDiffMode != InlineDiffMode::Off)
                         {
-                            QGitDiffWidgetPrivateSideRow sRow;
-                            sRow.oldLineIdx = (k < delCount) ? (delStart + k) : -1;
-                            sRow.newLineIdx = (k < addCount) ? (addStart + k) : -1;
-                            sRow.rect = QRect(leftMargin, sideRowY, totalDiffWidth, lineHeight);
-                            sRow.leftRect = QRect(leftMargin, sideRowY, sidePanelWidth, lineHeight);
-                            sRow.rightRect = QRect(leftMargin + sidePanelWidth + 1, sideRowY, sidePanelWidth, lineHeight);
-                            hunk.sideRows.push_back(sRow);
-                            sideRowY += lineHeight;
+                            for (const auto &anchor : matchedAnchors)
+                            {
+                                auto &delLine = hunk.lines[delIndices[anchor.first]];
+                                auto &addLine = hunk.lines[addIndices[anchor.second]];
+
+                                const QByteArray delStripped = QGitDiffLineAlign::stripLineEnding(delLine.content);
+                                const QByteArray addStripped = QGitDiffLineAlign::stripLineEnding(addLine.content);
+
+                                delLine.inlineRanges = QGitDiffLineAlign::computeChangedRanges(addStripped, delStripped, wordLevel);
+                                addLine.inlineRanges = QGitDiffLineAlign::computeChangedRanges(delStripped, addStripped, wordLevel);
+
+                                updateCharOffsets(delLine);
+                                updateCharOffsets(addLine);
+                            }
                         }
+                    }
+
+                    if (isSideBySide)
+                    {
+                        auto emitGap = [&](int dFrom, int dTo, int aFrom, int aTo) {
+                            const int uDel = dTo - dFrom;
+                            const int uAdd = aTo - aFrom;
+                            const int maxGap = std::max(uDel, uAdd);
+                            for (int k = 0; k < maxGap; ++k)
+                            {
+                                const int oldIdx = (k < uDel) ? delIndices[dFrom + k] : -1;
+                                const int newIdx = (k < uAdd) ? addIndices[aFrom + k] : -1;
+                                emitSideRow(oldIdx, newIdx);
+                            }
+                        };
+
+                        int prevD = 0;
+                        int prevA = 0;
+                        for (const auto &anchor : matchedAnchors)
+                        {
+                            emitGap(prevD, anchor.first, prevA, anchor.second);
+                            emitSideRow(delIndices[anchor.first], addIndices[anchor.second]);
+                            prevD = anchor.first + 1;
+                            prevA = anchor.second + 1;
+                        }
+                        emitGap(prevD, static_cast<int>(delIndices.size()), prevA, static_cast<int>(addIndices.size()));
                     }
                 }
 
-                hunk_h = sideRowY - (y + file_h);
+                if (isSideBySide)
+                {
+                    hunk_h = sideRowY - (y + file_h);
+                }
             }
 
             hunk.rect.setHeight(hunk_h);
