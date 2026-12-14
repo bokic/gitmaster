@@ -5346,6 +5346,82 @@ void QGit::commitDiffContent(const QString &first, const QString &second, const 
     emit commitDiffContentReply(first, second, items, error);
 }
 
+void QGit::diffBinaryContent(const QString &first, const QString &second, const QString &oldPath, const QString &newPath, const QByteArray &oldOid, const QByteArray &newOid, int maxBytes)
+{
+    QByteArray oldData;
+    QByteArray newData;
+    bool oldTruncated = false;
+    bool newTruncated = false;
+    quint64 oldTotalSize = 0;
+    quint64 newTotalSize = 0;
+    QGitError error;
+    const QString replyPath = !newPath.isEmpty() ? newPath : oldPath;
+
+    const auto readBlobBytes = [&](git_repository *repo, const QByteArray &oidBytes, QByteArray &outData, bool &outTruncated, quint64 &outTotalSize) -> bool {
+        if (oidBytes.size() != GIT_OID_RAWSZ)
+            return false;
+
+        git_oid oid;
+        memcpy(oid.id, oidBytes.constData(), GIT_OID_RAWSZ);
+        if (git_oid_is_zero(&oid))
+            return false;
+
+        GitBlob blob;
+        const int res = git_blob_lookup(blob, repo, &oid);
+        if (res != 0)
+            throw QGitError("git_blob_lookup", res);
+
+        const git_object_size_t totalSize = git_blob_rawsize(blob);
+        outTotalSize = static_cast<quint64>(totalSize);
+        const quint64 limit = maxBytes > 0 ? static_cast<quint64>(maxBytes) : outTotalSize;
+        const quint64 readLen = std::min(outTotalSize, limit);
+        outTruncated = outTotalSize > limit;
+
+        if (readLen > 0) {
+            const char *raw = static_cast<const char *>(git_blob_rawcontent(blob));
+            outData = QByteArray(raw, static_cast<int>(readLen));
+        }
+        return true;
+    };
+
+    try
+    {
+        GitRepository repo;
+        const int res = git_repository_open(repo, path().absolutePath().toUtf8().constData());
+        if (res)
+        {
+            throw QGitError("git_repository_open", res);
+        }
+
+        readBlobBytes(repo, oldOid, oldData, oldTruncated, oldTotalSize);
+
+        if (!readBlobBytes(repo, newOid, newData, newTruncated, newTotalSize))
+        {
+            // Unstaged workdir files may have a zeroed new_file OID; read directly from disk
+            if (second == QLatin1String("unstaged") && !newPath.isEmpty())
+            {
+                const QString fullPath = path().filePath(newPath);
+                QFileInfo fi(fullPath);
+                if (fi.exists() && fi.isFile())
+                {
+                    newTotalSize = static_cast<quint64>(fi.size());
+                    const quint64 limit = maxBytes > 0 ? static_cast<quint64>(maxBytes) : newTotalSize;
+                    newTruncated = newTotalSize > limit;
+                    QFile f(fullPath);
+                    if (f.open(QIODevice::ReadOnly))
+                    {
+                        newData = f.read(static_cast<qint64>(limit));
+                    }
+                }
+            }
+        }
+    } catch (const QGitError &ex) {
+        error = ex;
+    }
+
+    emit diffBinaryContentReply(first, second, replyPath, oldData, newData, oldTruncated, newTruncated, oldTotalSize, newTotalSize, error);
+}
+
 void QGit::stageFiles(const QStringList &items)
 {
     QGitError error;

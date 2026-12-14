@@ -229,8 +229,12 @@ QGitRepository::QGitRepository(const QString &path, QWidget *parent)
 
     connect(ui->commit_diff, &QGitDiffWidget::requestGitDiff, m_git, &QGit::commitDiffContent);
     connect(m_git, &QGit::commitDiffContentReply, ui->commit_diff, &QGitDiffWidget::responseGitDiff);
+    connect(ui->commit_diff, &QGitDiffWidget::requestBinaryContent, m_git, &QGit::diffBinaryContent);
+    connect(m_git, &QGit::diffBinaryContentReply, ui->commit_diff, &QGitDiffWidget::responseBinaryContent);
     connect(ui->logHistory_diff, &QGitDiffWidget::requestGitDiff, m_git, &QGit::commitDiffContent);
     connect(m_git, &QGit::commitDiffContentReply, ui->logHistory_diff, &QGitDiffWidget::responseGitDiff);
+    connect(ui->logHistory_diff, &QGitDiffWidget::requestBinaryContent, m_git, &QGit::diffBinaryContent);
+    connect(m_git, &QGit::diffBinaryContentReply, ui->logHistory_diff, &QGitDiffWidget::responseBinaryContent);
 
     connect(ui->commit_diff, &QGitDiffWidget::select, this, &QGitRepository::selectedLines);
 

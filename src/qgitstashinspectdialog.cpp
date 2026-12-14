@@ -47,6 +47,8 @@ QGitStashInspectDialog::QGitStashInspectDialog(const QDir &repoPath, const QStri
     connect(this, &QGitStashInspectDialog::requestListCommits, m_git, &QGit::listCommits);
     connect(ui->diffWidget, &QGitDiffWidget::requestGitDiff, m_git, &QGit::commitDiffContent);
     connect(m_git, &QGit::commitDiffContentReply, this, &QGitStashInspectDialog::onCommitDiffContentReply);
+    connect(ui->diffWidget, &QGitDiffWidget::requestBinaryContent, m_git, &QGit::diffBinaryContent);
+    connect(m_git, &QGit::diffBinaryContentReply, ui->diffWidget, &QGitDiffWidget::responseBinaryContent);
     connect(m_git, &QGit::commitDiffReply, this, &QGitStashInspectDialog::onCommitDiffReply);
     connect(m_git, &QGit::listCommitsReply, this, &QGitStashInspectDialog::onListCommitsReply);
 

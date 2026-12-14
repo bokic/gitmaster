@@ -142,6 +142,166 @@ void drawHoverOverlay(QPainter &painter, const QRect &rect, const DiffThemeColor
     painter.drawRect(rect.adjusted(0, 0, -1, -1));
 }
 
+QString formatByteSize(quint64 bytes)
+{
+    if (bytes < 1024)
+        return QStringLiteral("%1 B").arg(bytes);
+    if (bytes < 1024ULL * 1024ULL)
+        return QStringLiteral("%1 KB").arg(QString::number(static_cast<double>(bytes) / 1024.0, 'f', 1));
+    if (bytes < 1024ULL * 1024ULL * 1024ULL)
+        return QStringLiteral("%1 MB").arg(QString::number(static_cast<double>(bytes) / (1024.0 * 1024.0), 'f', 2));
+    return QStringLiteral("%1 GB").arg(QString::number(static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0), 'f', 2));
+}
+
+struct HexDiffRow
+{
+    quint32 offset = 0;
+    char origin = ' ';
+    QString text;
+    QVector<QPair<int, int>> highlightRanges;
+    QRect rect;
+
+    QRect leftRect;
+    QRect rightRect;
+    QString leftText;
+    QString rightText;
+    char leftOrigin = ' ';
+    char rightOrigin = ' ';
+    QVector<QPair<int, int>> leftHighlights;
+    QVector<QPair<int, int>> rightHighlights;
+};
+
+QString formatHexLine(quint32 offset, const char *data, int len)
+{
+    static const char hexDigits[] = "0123456789abcdef";
+    QString line;
+    line.reserve(78);
+
+    for (int shift = 28; shift >= 0; shift -= 4)
+        line.append(QLatin1Char(hexDigits[(offset >> shift) & 0xF]));
+    line.append(QStringLiteral("  "));
+
+    for (int i = 0; i < 16; ++i) {
+        if (i == 8)
+            line.append(QLatin1Char(' '));
+        if (i < len) {
+            const unsigned char b = static_cast<unsigned char>(data[i]);
+            line.append(QLatin1Char(hexDigits[b >> 4]));
+            line.append(QLatin1Char(hexDigits[b & 0xF]));
+            line.append(QLatin1Char(' '));
+        } else {
+            line.append(QStringLiteral("   "));
+        }
+    }
+
+    line.append(QStringLiteral(" |"));
+    for (int i = 0; i < 16; ++i) {
+        if (i < len) {
+            const unsigned char b = static_cast<unsigned char>(data[i]);
+            line.append((b >= 0x20 && b <= 0x7E) ? QLatin1Char(static_cast<char>(b)) : QLatin1Char('.'));
+        } else {
+            line.append(QLatin1Char(' '));
+        }
+    }
+    line.append(QLatin1Char('|'));
+    return line;
+}
+
+void computeHexByteHighlights(const char *a, int aLen, const char *b, int bLen, QVector<QPair<int, int>> &outHighlights)
+{
+    for (int i = 0; i < aLen; ++i) {
+        const bool differs = (i >= bLen) || (a[i] != b[i]);
+        if (differs) {
+            const int hexPos = 10 + i * 3 + (i >= 8 ? 1 : 0);
+            const int asciiPos = 61 + i;
+            outHighlights.append({hexPos, 2});
+            outHighlights.append({asciiPos, 1});
+        }
+    }
+}
+
+QVector<HexDiffRow> buildHexRows(const QByteArray &oldData, const QByteArray &newData, int status, bool isSideBySide)
+{
+    QVector<HexDiffRow> rows;
+    const int oldSize = oldData.size();
+    const int newSize = newData.size();
+    const int maxLen = std::max(oldSize, newSize);
+
+    for (int offset = 0; offset < maxLen; offset += 16) {
+        const int oldSliceLen = std::clamp(oldSize - offset, 0, 16);
+        const int newSliceLen = std::clamp(newSize - offset, 0, 16);
+        const char *oldPtr = oldSliceLen > 0 ? (oldData.constData() + offset) : nullptr;
+        const char *newPtr = newSliceLen > 0 ? (newData.constData() + offset) : nullptr;
+        const bool same = (oldSliceLen == newSliceLen) && (oldSliceLen == 0 || memcmp(oldPtr, newPtr, static_cast<size_t>(oldSliceLen)) == 0);
+
+        if (isSideBySide) {
+            HexDiffRow row;
+            row.offset = static_cast<quint32>(offset);
+            if (oldSliceLen == 0) {
+                row.leftOrigin = 0;
+                row.rightOrigin = '+';
+                row.rightText = formatHexLine(row.offset, newPtr, newSliceLen);
+            } else if (newSliceLen == 0) {
+                row.leftOrigin = '-';
+                row.leftText = formatHexLine(row.offset, oldPtr, oldSliceLen);
+                row.rightOrigin = 0;
+            } else if (same) {
+                row.leftOrigin = ' ';
+                row.rightOrigin = ' ';
+                row.leftText = formatHexLine(row.offset, oldPtr, oldSliceLen);
+                row.rightText = row.leftText;
+            } else {
+                row.leftOrigin = '-';
+                row.rightOrigin = '+';
+                row.leftText = formatHexLine(row.offset, oldPtr, oldSliceLen);
+                row.rightText = formatHexLine(row.offset, newPtr, newSliceLen);
+                computeHexByteHighlights(oldPtr, oldSliceLen, newPtr, newSliceLen, row.leftHighlights);
+                computeHexByteHighlights(newPtr, newSliceLen, oldPtr, oldSliceLen, row.rightHighlights);
+            }
+            rows.push_back(std::move(row));
+        } else {
+            if (status == GIT_DELTA_ADDED || oldSize == 0) {
+                HexDiffRow row;
+                row.offset = static_cast<quint32>(offset);
+                row.origin = '+';
+                row.text = formatHexLine(row.offset, newPtr, newSliceLen);
+                rows.push_back(std::move(row));
+            } else if (status == GIT_DELTA_DELETED || newSize == 0) {
+                HexDiffRow row;
+                row.offset = static_cast<quint32>(offset);
+                row.origin = '-';
+                row.text = formatHexLine(row.offset, oldPtr, oldSliceLen);
+                rows.push_back(std::move(row));
+            } else if (same) {
+                HexDiffRow row;
+                row.offset = static_cast<quint32>(offset);
+                row.origin = ' ';
+                row.text = formatHexLine(row.offset, oldPtr, oldSliceLen);
+                rows.push_back(std::move(row));
+            } else {
+                if (oldSliceLen > 0) {
+                    HexDiffRow delRow;
+                    delRow.offset = static_cast<quint32>(offset);
+                    delRow.origin = '-';
+                    delRow.text = formatHexLine(delRow.offset, oldPtr, oldSliceLen);
+                    computeHexByteHighlights(oldPtr, oldSliceLen, newPtr, newSliceLen, delRow.highlightRanges);
+                    rows.push_back(std::move(delRow));
+                }
+                if (newSliceLen > 0) {
+                    HexDiffRow addRow;
+                    addRow.offset = static_cast<quint32>(offset);
+                    addRow.origin = '+';
+                    addRow.text = formatHexLine(addRow.offset, newPtr, newSliceLen);
+                    computeHexByteHighlights(newPtr, newSliceLen, oldPtr, oldSliceLen, addRow.highlightRanges);
+                    rows.push_back(std::move(addRow));
+                }
+            }
+        }
+    }
+
+    return rows;
+}
+
 } // namespace
 
 
@@ -212,6 +372,22 @@ public:
     QVector<QGitDiffWidgetPrivateHunk> hunks;
     QRect headerRect;
     QRect rect;
+
+    bool isBinary = false;
+    QRect binaryBannerRect;
+    QRect hexButtonRect;
+    QRect hexFooterRect;
+    bool hexExpanded = false;
+    bool hexLoading = false;
+    bool hexLoaded = false;
+    QString hexError;
+    QByteArray oldBinaryData;
+    QByteArray newBinaryData;
+    bool oldBinaryTruncated = false;
+    bool newBinaryTruncated = false;
+    quint64 oldBinaryTotalSize = 0;
+    quint64 newBinaryTotalSize = 0;
+    QVector<HexDiffRow> hexRows;
 };
 
 class QGitDiffWidgetPrivate : public QObject
@@ -267,6 +443,7 @@ void QGitDiffWidget::initFonts()
 void QGitDiffWidget::setGitDiff(const QString &first, const QString &second, const QStringList &files, const QMap<QString, git_status_t> &statuses)
 {
     m_private->clear();
+    m_hoverHexFile = -1;
 
     m_requestedFirst = first;
     m_requestedSecond = second;
@@ -563,6 +740,7 @@ void QGitDiffWidget::responseGitDiff(const QString &first, const QString &second
         return;
 
     m_private->clear();
+    m_hoverHexFile = -1;
 
     m_fontHeight = fm.height();
     m_fontAscent = fm.ascent();
@@ -634,6 +812,9 @@ void QGitDiffWidget::responseGitDiff(const QString &first, const QString &second
         file.nfiles = file_item.nfiles();
         file.simularity = file_item.simularity();
         file.status = file_item.status();
+        file.isBinary = (file_item.flags() & GIT_DIFF_FLAG_BINARY) != 0;
+        file.oldBinaryTotalSize = file_item.old_file().size();
+        file.newBinaryTotalSize = file_item.new_file().size();
 
         file.rect.setTop(y);
         file.rect.setLeft(leftMargin);
@@ -866,6 +1047,13 @@ void QGitDiffWidget::responseGitDiff(const QString &first, const QString &second
             file.hunks.push_back(hunk);
         }
 
+        if (file.isBinary)
+        {
+            const int bannerHeight = std::max(uiFm.height() + 22, 38);
+            file.binaryBannerRect = QRect(leftMargin, y + file_h, totalDiffWidth, bannerHeight);
+            file_h += bannerHeight;
+        }
+
         file.rect.setHeight(file_h);
 
         y += file_h;
@@ -875,6 +1063,144 @@ void QGitDiffWidget::responseGitDiff(const QString &first, const QString &second
 
     newSize = QSize(contentsMargins().left() + totalDiffWidth + contentsMargins().right(), y + contentsMargins().bottom());
 
+    setMinimumSize(newSize);
+    setMaximumSize(QWIDGETSIZE_MAX, newSize.height());
+    resize(std::max(width(), newSize.width()), newSize.height());
+
+    updateLayoutWidths();
+    update();
+}
+
+void QGitDiffWidget::responseBinaryContent(const QString &first, const QString &second, const QString &filePath, const QByteArray &oldData, const QByteArray &newData, bool oldTruncated, bool newTruncated, quint64 oldTotalSize, quint64 newTotalSize, const QGitError &error)
+{
+    if (first != m_requestedFirst || second != m_requestedSecond)
+        return;
+
+    bool matched = false;
+    const bool isSideBySide = (m_diffViewMode == DiffViewMode::SideBySide);
+    for (auto &file : m_private->files) {
+        const QString fPath = !file.new_file.path().isEmpty() ? file.new_file.path() : file.old_file.path();
+        if (fPath == filePath && file.isBinary) {
+            file.hexLoading = false;
+            if (error.hasError()) {
+                file.hexError = error.errorString();
+                file.hexLoaded = false;
+            } else {
+                file.hexError.clear();
+                file.hexLoaded = true;
+                file.oldBinaryData = oldData;
+                file.newBinaryData = newData;
+                file.oldBinaryTruncated = oldTruncated;
+                file.newBinaryTruncated = newTruncated;
+                file.oldBinaryTotalSize = oldTotalSize;
+                file.newBinaryTotalSize = newTotalSize;
+                file.hexRows = buildHexRows(oldData, newData, file.status, isSideBySide);
+            }
+            matched = true;
+            break;
+        }
+    }
+
+    if (matched) {
+        relayoutFiles();
+    }
+}
+
+void QGitDiffWidget::relayoutFiles()
+{
+    if (m_private->files.isEmpty())
+        return;
+
+    QFontMetrics fm(m_font);
+    QFontMetrics uiFm(m_uiFont);
+    const int lineHeight = m_fontHeight + 6;
+    const int fileHeaderHeight = std::max(uiFm.height() + 18, m_fontHeight + 14);
+    const int bannerHeight = std::max(uiFm.height() + 22, 38);
+    const int footerHeight = uiFm.height() + 14;
+    const int fileGap = 12;
+    const int leftMargin = contentsMargins().left();
+    const bool isSideBySide = (m_diffViewMode == DiffViewMode::SideBySide);
+
+    // Ensure minContentWidth can fit expanded hex rows if any
+    const int hexTextWidth = fm.horizontalAdvance(QString(78, QLatin1Char('0')));
+    int requiredWidth = m_private->minContentWidth;
+    for (const auto &file : m_private->files) {
+        if (file.isBinary && file.hexExpanded && file.hexLoaded && !file.hexRows.isEmpty()) {
+            if (isSideBySide) {
+                const int panelW = std::max(m_private->sidePanelWidth, m_private->signWidth + 16 + hexTextWidth + 24);
+                m_private->sidePanelWidth = panelW;
+                requiredWidth = std::max(requiredWidth, panelW * 2 + 1);
+            } else {
+                requiredWidth = std::max(requiredWidth, m_private->signWidth + 20 + hexTextWidth + 24);
+            }
+        }
+    }
+    m_private->minContentWidth = requiredWidth;
+
+    int y = contentsMargins().top();
+    for (int i = 0; i < m_private->files.size(); ++i) {
+        if (i > 0)
+            y += fileGap;
+
+        auto &file = m_private->files[i];
+        const int oldTop = file.rect.top();
+        const int dy = y - oldTop;
+
+        file.rect.setTop(y);
+        file.rect.setLeft(leftMargin);
+        file.headerRect = QRect(leftMargin, y, requiredWidth, fileHeaderHeight);
+        int file_h = fileHeaderHeight;
+
+        if (file.isBinary) {
+            file.binaryBannerRect = QRect(leftMargin, y + file_h, requiredWidth, bannerHeight);
+            file_h += bannerHeight;
+
+            if (file.hexExpanded) {
+                if (file.hexLoading || !file.hexError.isEmpty() || file.hexRows.isEmpty()) {
+                    file.hexFooterRect = QRect(leftMargin, y + file_h, requiredWidth, footerHeight);
+                    file_h += footerHeight;
+                } else {
+                    for (auto &row : file.hexRows) {
+                        row.rect = QRect(leftMargin, y + file_h, requiredWidth, lineHeight);
+                        file_h += lineHeight;
+                    }
+                    if (file.oldBinaryTruncated || file.newBinaryTruncated) {
+                        file.hexFooterRect = QRect(leftMargin, y + file_h, requiredWidth, footerHeight);
+                        file_h += footerHeight;
+                    } else {
+                        file.hexFooterRect = QRect();
+                    }
+                }
+            } else {
+                file.hexFooterRect = QRect();
+            }
+        } else if (dy != 0) {
+            for (auto &hunk : file.hunks) {
+                hunk.rect.translate(0, dy);
+                hunk.headerRect.translate(0, dy);
+                for (auto &line : hunk.lines)
+                    line.rect.translate(0, dy);
+                for (auto &sRow : hunk.sideRows) {
+                    sRow.rect.translate(0, dy);
+                    sRow.leftRect.translate(0, dy);
+                    sRow.rightRect.translate(0, dy);
+                }
+            }
+        }
+
+        if (!file.isBinary) {
+            int hunksHeight = 0;
+            for (const auto &hunk : file.hunks)
+                hunksHeight += hunk.rect.height();
+            file_h += hunksHeight;
+        }
+
+        file.rect.setHeight(file_h);
+        y += file_h;
+    }
+
+    const QSize newSize(contentsMargins().left() + requiredWidth + contentsMargins().right(),
+                        y + contentsMargins().bottom());
     setMinimumSize(newSize);
     setMaximumSize(QWIDGETSIZE_MAX, newSize.height());
     resize(std::max(width(), newSize.width()), newSize.height());
@@ -895,9 +1221,27 @@ void QGitDiffWidget::updateLayoutWidths()
     const int sideW = isSideBySide ? std::max(m_private->sidePanelWidth, (effectiveWidth - 1) / 2) : effectiveWidth;
     const int rightSideW = isSideBySide ? (effectiveWidth - sideW - 1) : effectiveWidth;
 
+    QFontMetrics uiFm(m_uiFont);
+
     for (auto &file : m_private->files) {
         file.rect.setWidth(effectiveWidth);
         file.headerRect.setWidth(effectiveWidth);
+        if (file.isBinary) {
+            file.binaryBannerRect.setWidth(effectiveWidth);
+            const QString btnLabel = file.hexLoading ? tr("Loading...") : (file.hexExpanded ? tr("Hide Hex") : tr("View as Hex"));
+            const int btnW = std::max(96, uiFm.horizontalAdvance(btnLabel) + 24);
+            const int btnH = std::max(22, file.binaryBannerRect.height() - 12);
+            file.hexButtonRect = QRect(file.binaryBannerRect.right() - btnW - 12,
+                                       file.binaryBannerRect.top() + (file.binaryBannerRect.height() - btnH) / 2,
+                                       btnW, btnH);
+            if (!file.hexFooterRect.isNull())
+                file.hexFooterRect.setWidth(effectiveWidth);
+            for (auto &row : file.hexRows) {
+                row.rect.setWidth(effectiveWidth);
+                row.leftRect = QRect(leftMargin, row.rect.top(), sideW, row.rect.height());
+                row.rightRect = QRect(leftMargin + sideW + 1, row.rect.top(), rightSideW, row.rect.height());
+            }
+        }
         for (auto &hunk : file.hunks) {
             hunk.rect.setWidth(effectiveWidth);
             hunk.headerRect.setWidth(effectiveWidth);
@@ -1008,6 +1352,32 @@ void QGitDiffWidget::paintEvent(QPaintEvent *event)
                     painter.setFont(badgeFont);
                     painter.setPen(badgeAccent);
                     painter.drawText(pillRect, Qt::AlignCenter, badgeText);
+                    rightCursor = pillRect.left() - 10;
+                }
+
+                if (file.isBinary) {
+                    const QString binBadge = tr("BINARY");
+                    QFont badgeFont = m_uiFont;
+                    badgeFont.setBold(true);
+                    if (badgeFont.pointSizeF() > 0)
+                        badgeFont.setPointSizeF(std::max(7.5, badgeFont.pointSizeF() - 1.5));
+                    QFontMetrics bFm(badgeFont);
+                    const int pillPadX = 8;
+                    const int pillH = bFm.height() + 4;
+                    const int pillW = bFm.horizontalAdvance(binBadge) + pillPadX * 2;
+                    const QRect pillRect(rightCursor - pillW,
+                                         file.headerRect.top() + (file.headerRect.height() - pillH) / 2,
+                                         pillW, pillH);
+
+                    QPainterPath pillPath;
+                    pillPath.addRoundedRect(pillRect, 4.0, 4.0);
+                    painter.fillPath(pillPath, blendColor(colors.fileHeaderBg, colors.lineNumText, colors.isDark ? 0.22 : 0.14));
+                    painter.setPen(QPen(blendColor(colors.fileHeaderBg, colors.lineNumText, 0.45), 1));
+                    painter.drawPath(pillPath);
+
+                    painter.setFont(badgeFont);
+                    painter.setPen(colors.fileHeaderDirText);
+                    painter.drawText(pillRect, Qt::AlignCenter, binBadge);
                     rightCursor = pillRect.left() - 10;
                 }
 
@@ -1344,6 +1714,223 @@ void QGitDiffWidget::paintEvent(QPaintEvent *event)
                 hunkIndex++;
             }
 
+            if (file.isBinary && !file.binaryBannerRect.isNull())
+            {
+                if (!event->region().intersected(file.binaryBannerRect).isEmpty())
+                {
+                    painter.fillRect(file.binaryBannerRect, colors.contextGutterBg);
+                    if (file.hexExpanded) {
+                        painter.setPen(QPen(colors.fileCardBorder, 1));
+                        painter.drawLine(file.binaryBannerRect.left(), file.binaryBannerRect.bottom(),
+                                         file.binaryBannerRect.right(), file.binaryBannerRect.bottom());
+                    }
+
+                    QString statusLabel;
+                    switch (file.status) {
+                    case GIT_DELTA_ADDED: statusLabel = tr("Binary file added"); break;
+                    case GIT_DELTA_DELETED: statusLabel = tr("Binary file deleted"); break;
+                    case GIT_DELTA_RENAMED: statusLabel = tr("Binary file renamed"); break;
+                    default: statusLabel = tr("Binary file changed"); break;
+                    }
+
+                    QString sizeSummary;
+                    const quint64 oldSz = file.oldBinaryTotalSize;
+                    const quint64 newSz = file.newBinaryTotalSize;
+                    if (file.status == GIT_DELTA_ADDED) {
+                        sizeSummary = formatByteSize(newSz);
+                    } else if (file.status == GIT_DELTA_DELETED) {
+                        sizeSummary = formatByteSize(oldSz);
+                    } else {
+                        const qint64 delta = static_cast<qint64>(newSz) - static_cast<qint64>(oldSz);
+                        QString deltaStr;
+                        if (delta > 0)
+                            deltaStr = QStringLiteral(" (+%1)").arg(formatByteSize(static_cast<quint64>(delta)));
+                        else if (delta < 0)
+                            deltaStr = QStringLiteral(" (-%1)").arg(formatByteSize(static_cast<quint64>(-delta)));
+                        else
+                            deltaStr = QStringLiteral(" (unchanged size)");
+                        sizeSummary = QStringLiteral("%1 → %2%3").arg(formatByteSize(oldSz), formatByteSize(newSz), deltaStr);
+                    }
+
+                    const int textY = file.binaryBannerRect.top() + (file.binaryBannerRect.height() - uiFm.height()) / 2 + uiFm.ascent();
+                    int textX = file.binaryBannerRect.left() + 14;
+                    const int maxInfoRight = file.hexButtonRect.isNull() ? (file.binaryBannerRect.right() - 12) : (file.hexButtonRect.left() - 12);
+
+                    painter.setFont(boldUiFont);
+                    painter.setPen(colors.fileHeaderText);
+                    painter.drawText(textX, textY, statusLabel);
+                    textX += boldUiFm.horizontalAdvance(statusLabel) + 12;
+
+                    if (textX < maxInfoRight) {
+                        painter.setFont(m_uiFont);
+                        painter.setPen(colors.fileHeaderDirText);
+                        const QString elidedSize = uiFm.elidedText(sizeSummary, Qt::ElideRight, maxInfoRight - textX);
+                        painter.drawText(textX, textY, elidedSize);
+                    }
+
+                    if (!file.hexButtonRect.isNull()) {
+                        const bool isHovered = (fileIndex == m_hoverHexFile);
+                        const QColor btnBg = isHovered
+                            ? blendColor(colors.fileHeaderBg, colors.hunkHeaderText, colors.isDark ? 0.25 : 0.16)
+                            : colors.fileHeaderBg;
+                        const QColor btnBorder = isHovered ? colors.hunkHeaderText : colors.fileCardBorder;
+
+                        QPainterPath btnPath;
+                        btnPath.addRoundedRect(file.hexButtonRect, 4.0, 4.0);
+                        painter.fillPath(btnPath, btnBg);
+                        painter.setPen(QPen(btnBorder, 1));
+                        painter.drawPath(btnPath);
+
+                        const QString btnLabel = file.hexLoading ? tr("Loading...") : (file.hexExpanded ? tr("Hide Hex") : tr("View as Hex"));
+                        painter.setFont(m_uiFont);
+                        painter.setPen(isHovered ? colors.hunkHeaderText : colors.fileHeaderText);
+                        painter.drawText(file.hexButtonRect, Qt::AlignCenter, btnLabel);
+                    }
+                }
+
+                if (file.hexExpanded)
+                {
+                    if (file.hexLoading) {
+                        if (!file.hexFooterRect.isNull() && !event->region().intersected(file.hexFooterRect).isEmpty()) {
+                            painter.fillRect(file.hexFooterRect, colors.contextBg);
+                            painter.setFont(m_uiFont);
+                            painter.setPen(colors.fileHeaderDirText);
+                            painter.drawText(file.hexFooterRect.adjusted(14, 0, -14, 0), Qt::AlignVCenter | Qt::AlignLeft, tr("Loading binary content..."));
+                        }
+                    } else if (!file.hexError.isEmpty()) {
+                        if (!file.hexFooterRect.isNull() && !event->region().intersected(file.hexFooterRect).isEmpty()) {
+                            painter.fillRect(file.hexFooterRect, colors.deletedBg);
+                            painter.setFont(m_uiFont);
+                            painter.setPen(colors.deletedSignText);
+                            painter.drawText(file.hexFooterRect.adjusted(14, 0, -14, 0), Qt::AlignVCenter | Qt::AlignLeft, file.hexError);
+                        }
+                    } else if (file.hexRows.isEmpty()) {
+                        if (!file.hexFooterRect.isNull() && !event->region().intersected(file.hexFooterRect).isEmpty()) {
+                            painter.fillRect(file.hexFooterRect, colors.contextBg);
+                            painter.setFont(m_uiFont);
+                            painter.setPen(colors.fileHeaderDirText);
+                            painter.drawText(file.hexFooterRect.adjusted(14, 0, -14, 0), Qt::AlignVCenter | Qt::AlignLeft, tr("Empty binary file (0 B)."));
+                        }
+                    } else {
+                        painter.setFont(m_font);
+                        for (const auto &row : file.hexRows) {
+                            if (event->region().intersected(row.rect).isEmpty())
+                                continue;
+
+                            const int yFont = row.rect.top() + (row.rect.height() - m_fontHeight) / 2 + m_fontAscent;
+
+                            if (isSideBySide) {
+                                // Left panel
+                                if (row.leftOrigin == 0) {
+                                    drawEmptySlotHatch(painter, row.leftRect, colors);
+                                } else {
+                                    const bool isDel = (row.leftOrigin == '-');
+                                    const QColor &rowBg = isDel ? colors.deletedBg : colors.contextBg;
+                                    const QColor &gutterBg = isDel ? colors.deletedGutterBg : colors.contextGutterBg;
+                                    const QRect gutterRect(row.leftRect.left(), row.leftRect.top(), signWidth + 8, row.leftRect.height());
+                                    const QRect codeRect(gutterRect.right() + 1, row.leftRect.top(), row.leftRect.width() - gutterRect.width() - 1, row.leftRect.height());
+
+                                    painter.fillRect(gutterRect, gutterBg);
+                                    painter.fillRect(codeRect, rowBg);
+                                    painter.setPen(QPen(colors.gutterBorder, 1));
+                                    painter.drawLine(gutterRect.right(), row.leftRect.top(), gutterRect.right(), row.leftRect.bottom());
+
+                                    if (isDel) {
+                                        painter.setPen(colors.deletedSignText);
+                                        painter.drawText(gutterRect.left() + 6, yFont, QStringLiteral("-"));
+                                    }
+
+                                    const int contentX = codeRect.left() + 8;
+                                    for (const auto &hl : row.leftHighlights) {
+                                        const int x1 = contentX + fm.horizontalAdvance(row.leftText, hl.first);
+                                        const int x2 = contentX + fm.horizontalAdvance(row.leftText, hl.first + hl.second);
+                                        painter.fillRect(QRect(x1, row.leftRect.top(), x2 - x1, row.leftRect.height()), colors.deletedInlineBg);
+                                    }
+                                    painter.setPen(colors.contextText);
+                                    painter.drawText(contentX, yFont, row.leftText);
+                                }
+
+                                // Divider
+                                const int divX = row.leftRect.right() + 1;
+                                painter.setPen(QPen(colors.dividerColor, 1));
+                                painter.drawLine(divX, row.rect.top(), divX, row.rect.bottom());
+
+                                // Right panel
+                                if (row.rightOrigin == 0) {
+                                    drawEmptySlotHatch(painter, row.rightRect, colors);
+                                } else {
+                                    const bool isAdd = (row.rightOrigin == '+');
+                                    const QColor &rowBg = isAdd ? colors.addedBg : colors.contextBg;
+                                    const QColor &gutterBg = isAdd ? colors.addedGutterBg : colors.contextGutterBg;
+                                    const QRect gutterRect(row.rightRect.left(), row.rightRect.top(), signWidth + 8, row.rightRect.height());
+                                    const QRect codeRect(gutterRect.right() + 1, row.rightRect.top(), row.rightRect.width() - gutterRect.width() - 1, row.rightRect.height());
+
+                                    painter.fillRect(gutterRect, gutterBg);
+                                    painter.fillRect(codeRect, rowBg);
+                                    painter.setPen(QPen(colors.gutterBorder, 1));
+                                    painter.drawLine(gutterRect.right(), row.rightRect.top(), gutterRect.right(), row.rightRect.bottom());
+
+                                    if (isAdd) {
+                                        painter.setPen(colors.addedSignText);
+                                        painter.drawText(gutterRect.left() + 6, yFont, QStringLiteral("+"));
+                                    }
+
+                                    const int contentX = codeRect.left() + 8;
+                                    for (const auto &hl : row.rightHighlights) {
+                                        const int x1 = contentX + fm.horizontalAdvance(row.rightText, hl.first);
+                                        const int x2 = contentX + fm.horizontalAdvance(row.rightText, hl.first + hl.second);
+                                        painter.fillRect(QRect(x1, row.rightRect.top(), x2 - x1, row.rightRect.height()), colors.addedInlineBg);
+                                    }
+                                    painter.setPen(colors.contextText);
+                                    painter.drawText(contentX, yFont, row.rightText);
+                                }
+                            } else {
+                                const bool isDel = (row.origin == '-');
+                                const bool isAdd = (row.origin == '+');
+                                const QColor &rowBg = isDel ? colors.deletedBg : (isAdd ? colors.addedBg : colors.contextBg);
+                                const QColor &gutterBg = isDel ? colors.deletedGutterBg : (isAdd ? colors.addedGutterBg : colors.contextGutterBg);
+                                const QRect gutterRect(row.rect.left(), row.rect.top(), signWidth + 10, row.rect.height());
+                                const QRect codeRect(gutterRect.right() + 1, row.rect.top(), row.rect.width() - gutterRect.width() - 1, row.rect.height());
+
+                                painter.fillRect(gutterRect, gutterBg);
+                                painter.fillRect(codeRect, rowBg);
+                                painter.setPen(QPen(colors.gutterBorder, 1));
+                                painter.drawLine(gutterRect.right(), row.rect.top(), gutterRect.right(), row.rect.bottom());
+
+                                if (isDel || isAdd) {
+                                    painter.setPen(isDel ? colors.deletedSignText : colors.addedSignText);
+                                    painter.drawText(gutterRect.left() + 7, yFont, isDel ? QStringLiteral("-") : QStringLiteral("+"));
+                                }
+
+                                const int contentX = codeRect.left() + 10;
+                                if (!row.highlightRanges.isEmpty()) {
+                                    const QColor &hlColor = isDel ? colors.deletedInlineBg : colors.addedInlineBg;
+                                    for (const auto &hl : row.highlightRanges) {
+                                        const int x1 = contentX + fm.horizontalAdvance(row.text, hl.first);
+                                        const int x2 = contentX + fm.horizontalAdvance(row.text, hl.first + hl.second);
+                                        painter.fillRect(QRect(x1, row.rect.top(), x2 - x1, row.rect.height()), hlColor);
+                                    }
+                                }
+                                painter.setPen(colors.contextText);
+                                painter.drawText(contentX, yFont, row.text);
+                            }
+                        }
+
+                        if (!file.hexFooterRect.isNull() && !event->region().intersected(file.hexFooterRect).isEmpty()) {
+                            painter.fillRect(file.hexFooterRect, colors.contextGutterBg);
+                            painter.setPen(QPen(colors.fileCardBorder, 1));
+                            painter.drawLine(file.hexFooterRect.left(), file.hexFooterRect.top(),
+                                             file.hexFooterRect.right(), file.hexFooterRect.top());
+                            painter.setFont(m_uiFont);
+                            painter.setPen(colors.fileHeaderDirText);
+                            const QString notice = tr("Hex preview truncated to 64 KB (old: %1, new: %2)")
+                                .arg(formatByteSize(file.oldBinaryTotalSize), formatByteSize(file.newBinaryTotalSize));
+                            painter.drawText(file.hexFooterRect.adjusted(14, 0, -14, 0), Qt::AlignVCenter | Qt::AlignLeft, notice);
+                        }
+                    }
+                }
+            }
+
             // Crisp card border around the entire file diff block
             painter.setPen(QPen(colors.fileCardBorder, 1));
             painter.setBrush(Qt::NoBrush);
@@ -1356,6 +1943,25 @@ void QGitDiffWidget::paintEvent(QPaintEvent *event)
 
 void QGitDiffWidget::mousePressEvent(QMouseEvent *event)
 {
+    if (event->button() == Qt::LeftButton)
+    {
+        for (auto &file : m_private->files) {
+            if (file.isBinary && file.hexButtonRect.contains(event->pos())) {
+                file.hexExpanded = !file.hexExpanded;
+                if (file.hexExpanded && !file.hexLoaded && !file.hexLoading) {
+                    file.hexLoading = true;
+                    file.hexError.clear();
+                    emit requestBinaryContent(m_requestedFirst, m_requestedSecond,
+                                              file.old_file.path(), file.new_file.path(),
+                                              file.old_file.id(), file.new_file.id(),
+                                              64 * 1024);
+                }
+                relayoutFiles();
+                return;
+            }
+        }
+    }
+
     if ((m_readonly)||(event->buttons() != Qt::LeftButton))
     {
         return;
@@ -1393,8 +1999,9 @@ void QGitDiffWidget::leaveEvent(QEvent *event)
 {
     QWidget::leaveEvent(event);
 
-    if (!m_readonly && (m_hoverFile != -1 || m_hoverHunk != -1 || m_hoverLine != -1))
+    if (m_hoverHexFile != -1 || (!m_readonly && (m_hoverFile != -1 || m_hoverHunk != -1 || m_hoverLine != -1)))
     {
+        m_hoverHexFile = -1;
         m_hoverFile = -1;
         m_hoverHunk = -1;
         m_hoverLine = -1;
@@ -1430,14 +2037,29 @@ void QGitDiffWidget::updatePosition()
     int l_hoverHunk = -1;
     int l_hoverLine = -1;
     int l_hoverSide = 0;
-
-    if (m_readonly)
-        return;
+    int l_hoverHexFile = -1;
 
     QPoint point = this->mapFromGlobal(QCursor::pos());
+    const auto &files = m_private->files;
+
+    for (int i = 0; i < files.size(); ++i) {
+        if (files[i].isBinary && files[i].hexButtonRect.contains(point)) {
+            l_hoverHexFile = i;
+            break;
+        }
+    }
+
+    if (m_readonly)
+    {
+        if (m_hoverHexFile != l_hoverHexFile) {
+            m_hoverHexFile = l_hoverHexFile;
+            setCursor(m_hoverHexFile >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
+            update();
+        }
+        return;
+    }
 
     int file_index = 0;
-    const auto &files = m_private->files;
     const int gutterBoundaryX = contentsMargins().left() + 6 + m_private->lineNumWidth * 2 + 6;
     const bool isSideBySide = (m_diffViewMode == DiffViewMode::SideBySide);
 
@@ -1560,14 +2182,15 @@ void QGitDiffWidget::updatePosition()
         file_index++;
     }
 
-    if ((m_hoverFile != l_hoverFile)||(m_hoverHunk != l_hoverHunk)||(m_hoverLine != l_hoverLine)||(m_hoverSide != l_hoverSide))
+    if ((m_hoverHexFile != l_hoverHexFile)||(m_hoverFile != l_hoverFile)||(m_hoverHunk != l_hoverHunk)||(m_hoverLine != l_hoverLine)||(m_hoverSide != l_hoverSide))
     {
+        m_hoverHexFile = l_hoverHexFile;
         m_hoverFile = l_hoverFile;
         m_hoverHunk = l_hoverHunk;
         m_hoverLine = l_hoverLine;
         m_hoverSide = l_hoverSide;
 
-        if (m_hoverHunk >= 0) {
+        if (m_hoverHexFile >= 0 || m_hoverHunk >= 0) {
             setCursor(Qt::PointingHandCursor);
         } else {
             setCursor(Qt::ArrowCursor);

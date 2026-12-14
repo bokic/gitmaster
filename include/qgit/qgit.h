@@ -315,6 +315,7 @@ public slots:
     void listChangedFiles(int show, int sort, bool reversed);
     void commitDiff(const QString &commitId, bool ignoreWhitespace = false);
     void commitDiffContent(const QString &first, const QString &second, const QStringList &files, uint32_t context_lines, bool ignoreWhitespace = false);
+    void diffBinaryContent(const QString &first, const QString &second, const QString &oldPath, const QString &newPath, const QByteArray &oldOid, const QByteArray &newOid, int maxBytes = 64 * 1024);
     void stageFiles(const QStringList &items);
     void unstageFiles(const QStringList &items);
     void stageFileLines(const QString &filename, const QVector<QGitDiffWidgetLine> &lines);
@@ -378,6 +379,7 @@ signals:
     void uncommittedFilesCountReply(int count);
     void commitDiffReply(const QString &commit_id, const QGitCommit &diff, const QGitError &error);
     void commitDiffContentReply(const QString &first, const QString &second, const QList<QGitDiffFile> &files, const QGitError &error);
+    void diffBinaryContentReply(const QString &first, const QString &second, const QString &filePath, const QByteArray &oldData, const QByteArray &newData, bool oldTruncated, bool newTruncated, quint64 oldTotalSize, quint64 newTotalSize, const QGitError &error);
     void stageFilesReply(const QGitError &error);
     void unstageFilesReply(const QGitError &error);
     void discardFilesReply(const QGitError &error);

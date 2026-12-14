@@ -49,10 +49,12 @@ public:
 
 signals:
     void requestGitDiff(const QString &first, const QString &second, const QStringList &files, uint32_t context_lines, bool ignoreWhitespace);
+    void requestBinaryContent(const QString &first, const QString &second, const QString &oldPath, const QString &newPath, const QByteArray &oldOid, const QByteArray &newOid, int maxBytes = 64 * 1024);
     void select(const QString &file, const QVector<QGitDiffWidgetLine> &lines);
 
 public slots:
     void responseGitDiff(const QString &first, const QString &second, const QList<QGitDiffFile> &diff, const QGitError &error);
+    void responseBinaryContent(const QString &first, const QString &second, const QString &filePath, const QByteArray &oldData, const QByteArray &newData, bool oldTruncated, bool newTruncated, quint64 oldTotalSize, quint64 newTotalSize, const QGitError &error);
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -67,6 +69,7 @@ private:
     void initFonts();
     void updatePosition();
     void updateLayoutWidths();
+    void relayoutFiles();
 
 private:
     QGitDiffWidgetPrivate *m_private = nullptr;
@@ -82,6 +85,7 @@ private:
     int m_hoverHunk = -1;
     int m_hoverLine = -1;
     int m_hoverSide = 0; // 0 = old (left), 1 = new (right), -1 = none
+    int m_hoverHexFile = -1;
     bool m_readonly = false;
     int m_linesOfContent = 3;
     bool m_ignoreWhitespace = false;
