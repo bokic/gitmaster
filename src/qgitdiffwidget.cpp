@@ -153,6 +153,18 @@ QString formatByteSize(quint64 bytes)
     return QStringLiteral("%1 GB").arg(QString::number(static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0), 'f', 2));
 }
 
+QString formatFileModeChange(quint16 oldMode, quint16 newMode)
+{
+    const QString oldStr = QString::number(oldMode, 8);
+    const QString newStr = QString::number(newMode, 8);
+    QString note;
+    if (oldMode == 0100644 && newMode == 0100755)
+        note = QStringLiteral(" (+x executable)");
+    else if (oldMode == 0100755 && newMode == 0100644)
+        note = QStringLiteral(" (-x executable)");
+    return QStringLiteral("%1 → %2%3").arg(oldStr, newStr, note);
+}
+
 struct HexDiffRow
 {
     quint32 offset = 0;
@@ -374,6 +386,8 @@ public:
     QRect rect;
 
     bool isBinary = false;
+    bool hasModeChange = false;
+    QRect modeBannerRect;
     QRect binaryBannerRect;
     QRect hexButtonRect;
     QRect hexFooterRect;
@@ -813,6 +827,7 @@ void QGitDiffWidget::responseGitDiff(const QString &first, const QString &second
         file.simularity = file_item.simularity();
         file.status = file_item.status();
         file.isBinary = (file_item.flags() & GIT_DIFF_FLAG_BINARY) != 0;
+        file.hasModeChange = (file.old_file.mode() != 0 && file.new_file.mode() != 0 && file.old_file.mode() != file.new_file.mode());
         file.oldBinaryTotalSize = file_item.old_file().size();
         file.newBinaryTotalSize = file_item.new_file().size();
 
@@ -822,6 +837,13 @@ void QGitDiffWidget::responseGitDiff(const QString &first, const QString &second
 
         file.headerRect = QRect(leftMargin, y, totalDiffWidth, fileHeaderHeight);
         file_h = fileHeaderHeight;
+
+        if (file.hasModeChange)
+        {
+            const int modeBannerHeight = std::max(uiFm.height() + 18, 34);
+            file.modeBannerRect = QRect(leftMargin, y + file_h, totalDiffWidth, modeBannerHeight);
+            file_h += modeBannerHeight;
+        }
 
         for(int pos_hunk = 0; pos_hunk < file_item.hunks().size(); pos_hunk++)
         {
@@ -1151,6 +1173,14 @@ void QGitDiffWidget::relayoutFiles()
         file.headerRect = QRect(leftMargin, y, requiredWidth, fileHeaderHeight);
         int file_h = fileHeaderHeight;
 
+        if (file.hasModeChange) {
+            const int modeBannerHeight = std::max(uiFm.height() + 18, 34);
+            file.modeBannerRect = QRect(leftMargin, y + file_h, requiredWidth, modeBannerHeight);
+            file_h += modeBannerHeight;
+        } else {
+            file.modeBannerRect = QRect();
+        }
+
         if (file.isBinary) {
             file.binaryBannerRect = QRect(leftMargin, y + file_h, requiredWidth, bannerHeight);
             file_h += bannerHeight;
@@ -1226,6 +1256,8 @@ void QGitDiffWidget::updateLayoutWidths()
     for (auto &file : m_private->files) {
         file.rect.setWidth(effectiveWidth);
         file.headerRect.setWidth(effectiveWidth);
+        if (file.hasModeChange && !file.modeBannerRect.isNull())
+            file.modeBannerRect.setWidth(effectiveWidth);
         if (file.isBinary) {
             file.binaryBannerRect.setWidth(effectiveWidth);
             const QString btnLabel = file.hexLoading ? tr("Loading...") : (file.hexExpanded ? tr("Hide Hex") : tr("View as Hex"));
@@ -1381,6 +1413,32 @@ void QGitDiffWidget::paintEvent(QPaintEvent *event)
                     rightCursor = pillRect.left() - 10;
                 }
 
+                if (file.hasModeChange) {
+                    const QString modeBadge = tr("MODE");
+                    QFont badgeFont = m_uiFont;
+                    badgeFont.setBold(true);
+                    if (badgeFont.pointSizeF() > 0)
+                        badgeFont.setPointSizeF(std::max(7.5, badgeFont.pointSizeF() - 1.5));
+                    QFontMetrics bFm(badgeFont);
+                    const int pillPadX = 8;
+                    const int pillH = bFm.height() + 4;
+                    const int pillW = bFm.horizontalAdvance(modeBadge) + pillPadX * 2;
+                    const QRect pillRect(rightCursor - pillW,
+                                         file.headerRect.top() + (file.headerRect.height() - pillH) / 2,
+                                         pillW, pillH);
+
+                    QPainterPath pillPath;
+                    pillPath.addRoundedRect(pillRect, 4.0, 4.0);
+                    painter.fillPath(pillPath, blendColor(colors.fileHeaderBg, colors.hunkHeaderText, colors.isDark ? 0.22 : 0.14));
+                    painter.setPen(QPen(blendColor(colors.fileHeaderBg, colors.hunkHeaderText, 0.45), 1));
+                    painter.drawPath(pillPath);
+
+                    painter.setFont(badgeFont);
+                    painter.setPen(colors.hunkHeaderText);
+                    painter.drawText(pillRect, Qt::AlignCenter, modeBadge);
+                    rightCursor = pillRect.left() - 10;
+                }
+
                 // +added / -deleted line counters
                 painter.setFont(boldUiFont);
                 if (file.deletedCount > 0) {
@@ -1430,6 +1488,33 @@ void QGitDiffWidget::paintEvent(QPaintEvent *event)
                     painter.setFont(boldUiFont);
                     painter.setPen(colors.fileHeaderText);
                     painter.drawText(pathLeft, headerCenterY, boldUiFm.elidedText(displayPath, Qt::ElideMiddle, maxPathWidth));
+                }
+            }
+
+            if (file.hasModeChange && !file.modeBannerRect.isNull() && !event->region().intersected(file.modeBannerRect).isEmpty())
+            {
+                painter.fillRect(file.modeBannerRect, colors.contextGutterBg);
+                if (file.isBinary || !file.hunks.isEmpty()) {
+                    painter.setPen(QPen(colors.fileCardBorder, 1));
+                    painter.drawLine(file.modeBannerRect.left(), file.modeBannerRect.bottom(),
+                                     file.modeBannerRect.right(), file.modeBannerRect.bottom());
+                }
+
+                const QString modeLabel = tr("File mode changed");
+                const QString modeDetail = formatFileModeChange(file.old_file.mode(), file.new_file.mode());
+                const int textY = file.modeBannerRect.top() + (file.modeBannerRect.height() - uiFm.height()) / 2 + uiFm.ascent();
+                int textX = file.modeBannerRect.left() + 14;
+                const int maxRight = file.modeBannerRect.right() - 12;
+
+                painter.setFont(boldUiFont);
+                painter.setPen(colors.fileHeaderText);
+                painter.drawText(textX, textY, modeLabel);
+                textX += boldUiFm.horizontalAdvance(modeLabel) + 12;
+
+                if (textX < maxRight) {
+                    painter.setFont(m_uiFont);
+                    painter.setPen(colors.fileHeaderDirText);
+                    painter.drawText(textX, textY, uiFm.elidedText(modeDetail, Qt::ElideRight, maxRight - textX));
                 }
             }
 
