@@ -547,6 +547,7 @@ void QGitRepository::push()
         QGit::PushOptions options = QGit::PushOption::None;
         if (dlg.tags()) options |= QGit::PushOption::Tags;
         if (dlg.force()) options |= QGit::PushOption::Force;
+        if (dlg.setUpstream()) options |= QGit::PushOption::SetUpstream;
 
         m_lastRemote = remote;
         m_lastBranches = branches;

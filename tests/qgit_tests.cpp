@@ -435,6 +435,88 @@ void testCommitDiffContentHunkAlignment()
     CHECK(sawAddedExtra);
 }
 
+void testPushLocalOnlyBranchAndSetUpstream()
+{
+    QTemporaryDir tmpRoot;
+    CHECK(tmpRoot.isValid());
+    const QString bareRemotePath = tmpRoot.filePath("remote.git");
+    const QString repoPath = tmpRoot.filePath("local");
+
+    git_repository *bareRepo = nullptr;
+    CHECK(git_repository_init(&bareRepo, bareRemotePath.toUtf8().constData(), 1) == 0);
+    git_repository_free(bareRepo);
+
+    initRepoWithCommit(repoPath);
+
+    QGit git;
+    git.setPath(QDir(repoPath));
+    git.addRemote("origin", bareRemotePath);
+
+    const QString initialBranch = git.currentBranch();
+    CHECK(!initialBranch.isEmpty());
+    CHECK(git.hasCommitsToPush());
+
+    // 1. Push initial branch with SetUpstream
+    QGitError pushErr;
+    QObject::connect(&git, &QGit::pushReply, [&](const QGitError &e) { pushErr = e; });
+    git.push("origin", {initialBranch}, QGit::PushOption::SetUpstream);
+    CHECK(!pushErr.hasError());
+    CHECK(git.branchUpstream(initialBranch) == QStringLiteral("origin/") + initialBranch);
+    CHECK(!git.hasCommitsToPush());
+
+    // 2. Create a local-only branch from initialBranch (must not set bogus "." upstream)
+    QGitError branchErr;
+    QObject::connect(&git, &QGit::createLocalBranchReply, [&](const QGitError &e) { branchErr = e; });
+    git.createLocalBranch("feature/local-only", initialBranch, QGit::BranchCreateOption::Checkout);
+    CHECK(!branchErr.hasError());
+    CHECK(git.branchUpstream("feature/local-only").isEmpty());
+    CHECK(git.hasCommitsToPush());
+
+    QGit::RepoStatusFlags statusFlags = QGit::RepoStatusFlag::None;
+    QObject::connect(&git, &QGit::listBranchesAndTagsReply,
+                     [&](const QList<QGitBranch> &, const QList<QGitTag> &,
+                         const QList<QGitSubmodule> &, const QList<QGitWorktree> &,
+                         QGit::RepoStatusFlags flags, const QGitError &) {
+                         statusFlags = flags;
+                     });
+    git.listBranchesAndTags();
+    CHECK(statusFlags.testFlag(QGit::RepoStatusFlag::HasRemotes));
+    CHECK(statusFlags.testFlag(QGit::RepoStatusFlag::HasCommitsToPush));
+
+    // 3. Push local-only branch with SetUpstream
+    pushErr = QGitError();
+    git.push("origin", {"feature/local-only"}, QGit::PushOption::SetUpstream);
+    CHECK(!pushErr.hasError());
+    CHECK(git.branchUpstream("feature/local-only") == QStringLiteral("origin/feature/local-only"));
+    CHECK(!git.hasCommitsToPush());
+
+    // Verify ref exists in bare remote
+    bareRepo = nullptr;
+    CHECK(git_repository_open(&bareRepo, bareRemotePath.toUtf8().constData()) == 0);
+    git_reference *remoteRef = nullptr;
+    CHECK(git_reference_lookup(&remoteRef, bareRepo, "refs/heads/feature/local-only") == 0);
+    git_reference_free(remoteRef);
+    git_repository_free(bareRepo);
+
+    // 4. Create another local branch and push WITHOUT SetUpstream
+    git.createLocalBranch("feature/no-upstream", initialBranch, QGit::BranchCreateOption::Checkout);
+    CHECK(!branchErr.hasError());
+    CHECK(git.hasCommitsToPush());
+
+    pushErr = QGitError();
+    git.push("origin", {"feature/no-upstream"}, QGit::PushOption::None);
+    CHECK(!pushErr.hasError());
+    CHECK(git.branchUpstream("feature/no-upstream").isEmpty());
+    CHECK(!git.hasCommitsToPush());
+
+    bareRepo = nullptr;
+    CHECK(git_repository_open(&bareRepo, bareRemotePath.toUtf8().constData()) == 0);
+    remoteRef = nullptr;
+    CHECK(git_reference_lookup(&remoteRef, bareRepo, "refs/heads/feature/no-upstream") == 0);
+    git_reference_free(remoteRef);
+    git_repository_free(bareRepo);
+}
+
 } // namespace
 
 int main(int argc, char *argv[])
@@ -455,6 +537,7 @@ int main(int argc, char *argv[])
     runTest("testCleanSkipsSymlinksAndNestedRepos", testCleanSkipsSymlinksAndNestedRepos);
     runTest("testDiffLineAlignmentAndInlineRanges", testDiffLineAlignmentAndInlineRanges);
     runTest("testCommitDiffContentHunkAlignment", testCommitDiffContentHunkAlignment);
+    runTest("testPushLocalOnlyBranchAndSetUpstream", testPushLocalOnlyBranchAndSetUpstream);
 
     git_libgit2_shutdown();
     return g_failures == 0 ? 0 : 1;

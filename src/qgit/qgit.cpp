@@ -866,8 +866,111 @@ QList<QGitRemote> QGit::remotes() const
     return ret;
 }
 
+static void ensureBranchUpstream(git_repository *repo,
+                                 git_reference *localBranchRef,
+                                 const QString &remoteName,
+                                 const QString &remoteBranchShortName)
+{
+    if (!repo || !localBranchRef || remoteName.isEmpty() || remoteBranchShortName.isEmpty())
+        return;
+
+    const QString trackingShort = remoteName + QLatin1Char('/') + remoteBranchShortName;
+    GitReference remoteTrackingRef;
+    if (git_branch_lookup(remoteTrackingRef, repo, trackingShort.toUtf8().constData(), GIT_BRANCH_REMOTE) != 0)
+    {
+        const git_oid *targetOid = git_reference_target(localBranchRef);
+        if (targetOid)
+        {
+            const QString fullTrackingRef = QStringLiteral("refs/remotes/") + trackingShort;
+            GitReference createdRef;
+            git_reference_create(createdRef,
+                                 repo,
+                                 fullTrackingRef.toUtf8().constData(),
+                                 targetOid,
+                                 1,
+                                 "push: update remote tracking ref");
+        }
+    }
+
+    git_branch_set_upstream(localBranchRef, trackingShort.toUtf8().constData());
+}
+
+static bool localBranchNeedsPush(git_repository *repo,
+                                 git_reference *localRef,
+                                 const git_strarray &remotesList,
+                                 int *outAhead = nullptr,
+                                 int *outBehind = nullptr)
+{
+    if (outAhead) *outAhead = 0;
+    if (outBehind) *outBehind = 0;
+
+    if (!repo || !localRef)
+        return false;
+
+    const git_oid *localOid = git_reference_target(localRef);
+    if (!localOid)
+        return false;
+
+    GitReference upstreamRef;
+    if (git_branch_upstream(upstreamRef, localRef) == 0 && git_reference_is_remote(upstreamRef))
+    {
+        const git_oid *upstreamOid = git_reference_target(upstreamRef);
+        if (!upstreamOid)
+            return false;
+
+        size_t sizeAhead = 0;
+        size_t sizeBehind = 0;
+        if (git_graph_ahead_behind(&sizeAhead, &sizeBehind, repo, localOid, upstreamOid) == 0)
+        {
+            if (outAhead) *outAhead = static_cast<int>(qMin<size_t>(sizeAhead, INT_MAX));
+            if (outBehind) *outBehind = static_cast<int>(qMin<size_t>(sizeBehind, INT_MAX));
+            return sizeAhead > 0;
+        }
+        return false;
+    }
+
+    if (remotesList.count == 0)
+        return false;
+
+    const char *shortName = nullptr;
+    if (git_branch_name(&shortName, localRef) != 0 || !shortName)
+        return false;
+
+    const QString branchShort = QString::fromUtf8(shortName);
+    bool foundRemoteCounterpart = false;
+
+    for (size_t r = 0; r < remotesList.count; ++r)
+    {
+        const QString remoteTrackingName = QString::fromUtf8(remotesList.strings[r]) + QLatin1Char('/') + branchShort;
+        GitReference remoteRef;
+        if (git_branch_lookup(remoteRef, repo, remoteTrackingName.toUtf8().constData(), GIT_BRANCH_REMOTE) == 0)
+        {
+            foundRemoteCounterpart = true;
+            const git_oid *remoteOid = git_reference_target(remoteRef);
+            if (!remoteOid)
+                continue;
+
+            size_t sizeAhead = 0;
+            size_t sizeBehind = 0;
+            if (git_graph_ahead_behind(&sizeAhead, &sizeBehind, repo, localOid, remoteOid) == 0)
+            {
+                if (sizeAhead > 0)
+                    return true;
+            }
+        }
+    }
+
+    return !foundRemoteCounterpart;
+}
+
 static bool hasCommitsToPushHelper(git_repository *repo)
 {
+    GitStrArray remotesList;
+    if (git_remote_list(remotesList, repo) != 0 || remotesList.value.count == 0)
+    {
+        return false;
+    }
+
     GitBranchIterator it;
     int res = git_branch_iterator_new(it, repo, GIT_BRANCH_LOCAL);
     if (res)
@@ -875,7 +978,6 @@ static bool hasCommitsToPushHelper(git_repository *repo)
         return false;
     }
 
-    bool hasCommits = false;
     git_branch_t type;
 
     forever
@@ -887,36 +989,13 @@ static bool hasCommitsToPushHelper(git_repository *repo)
             break;
         }
 
-        const git_oid *local_oid = git_reference_target(ref);
-        if (!local_oid)
+        if (localBranchNeedsPush(repo, ref, remotesList.value))
         {
-            continue;
-        }
-
-        GitReference upstream;
-        res = git_branch_upstream(upstream, ref);
-        if (res != 0)
-        {
-            continue;
-        }
-
-        const git_oid *upstream_oid = git_reference_target(upstream);
-        if (!upstream_oid)
-        {
-            continue;
-        }
-
-        size_t ahead = 0;
-        size_t behind = 0;
-        res = git_graph_ahead_behind(&ahead, &behind, repo, local_oid, upstream_oid);
-        if (res == 0 && ahead > 0)
-        {
-            hasCommits = true;
-            break;
+            return true;
         }
     }
 
-    return hasCommits;
+    return false;
 }
 
 bool QGit::hasCommitsToPush() const
@@ -989,15 +1068,21 @@ QString QGit::currentBranchPushTarget(const QDir &path)
     if (localRefName && git_branch_upstream_remote(upstreamRemote, repo, localRefName) == 0)
     {
         remoteName = QString::fromUtf8(upstreamRemote.value.ptr);
-
-        GitBuf upstreamRef;
-        if (git_branch_upstream_merge(upstreamRef, repo, localRefName) == 0 && upstreamRef.value.ptr)
+        if (remoteName == QStringLiteral("."))
         {
-            remoteBranch = QString::fromUtf8(upstreamRef.value.ptr);
-            const QString headsPrefix = QStringLiteral("refs/heads/");
-            if (remoteBranch.startsWith(headsPrefix))
+            remoteName.clear();
+        }
+        else
+        {
+            GitBuf upstreamRef;
+            if (git_branch_upstream_merge(upstreamRef, repo, localRefName) == 0 && upstreamRef.value.ptr)
             {
-                remoteBranch.remove(0, headsPrefix.size());
+                remoteBranch = QString::fromUtf8(upstreamRef.value.ptr);
+                const QString headsPrefix = QStringLiteral("refs/heads/");
+                if (remoteBranch.startsWith(headsPrefix))
+                {
+                    remoteBranch.remove(0, headsPrefix.size());
+                }
             }
         }
     }
@@ -1033,6 +1118,30 @@ QString QGit::currentBranchPushTarget(const QDir &path)
 QString QGit::currentBranchPushTarget() const
 {
     return currentBranchPushTarget(path());
+}
+
+QString QGit::branchUpstream(const QString &localBranchName) const
+{
+    if (localBranchName.isEmpty() || path().absolutePath().isEmpty())
+        return QString();
+
+    GitRepository repo;
+    if (git_repository_open(repo, path().absolutePath().toUtf8().constData()) != 0)
+        return QString();
+
+    GitReference branchRef;
+    if (git_branch_lookup(branchRef, repo, localBranchName.toUtf8().constData(), GIT_BRANCH_LOCAL) != 0)
+        return QString();
+
+    GitReference upstreamRef;
+    if (git_branch_upstream(upstreamRef, branchRef) == 0 && git_reference_is_remote(upstreamRef))
+    {
+        const char *upName = nullptr;
+        if (git_branch_name(&upName, upstreamRef) == 0 && upName)
+            return QString::fromUtf8(upName);
+    }
+
+    return QString();
 }
 
 QString QGit::headCommitId() const
@@ -1734,7 +1843,17 @@ void QGit::createLocalBranchInternal(const QString &name, const QString &commit_
 
     if (!commit_id.isEmpty())
     {
-        git_branch_set_upstream(branch, commit_id.toUtf8().constData());
+        QString remoteBranchName = commit_id;
+        if (remoteBranchName.startsWith(QStringLiteral("refs/remotes/")))
+        {
+            remoteBranchName.remove(0, 13);
+        }
+
+        GitReference remoteRef;
+        if (git_branch_lookup(remoteRef, repo, remoteBranchName.toUtf8().constData(), GIT_BRANCH_REMOTE) == 0)
+        {
+            git_branch_set_upstream(branch, remoteBranchName.toUtf8().constData());
+        }
     }
 
     if (checkout)
@@ -4362,6 +4481,12 @@ void QGit::listBranchesAndTags()
             throw QGitError("git_repository_open", res);
         }
 
+        GitStrArray remotes_list;
+        if (git_remote_list(remotes_list, repo) == 0)
+        {
+            hasRemotes = remotes_list.value.count > 0;
+        }
+
         GitBranchIterator it;
         res = git_branch_iterator_new(it, repo, GIT_BRANCH_ALL);
         if (res)
@@ -4393,26 +4518,9 @@ void QGit::listBranchesAndTags()
 
                 if (type == GIT_BRANCH_LOCAL)
                 {
-                    GitReference upstream_ref;
-                    int upstream_res = git_branch_upstream(upstream_ref, ref);
-                    if (upstream_res == 0)
+                    if (localBranchNeedsPush(repo, ref, remotes_list.value, &ahead, &behind))
                     {
-                        const git_oid *local_oid = git_reference_target(ref);
-                        const git_oid *upstream_oid = git_reference_target(upstream_ref);
-                        if (local_oid && upstream_oid)
-                        {
-                            size_t size_ahead = 0;
-                            size_t size_behind = 0;
-                            if (git_graph_ahead_behind(&size_ahead, &size_behind, repo, local_oid, upstream_oid) == 0)
-                            {
-                                ahead = static_cast<int>(qMin<size_t>(size_ahead, INT_MAX));
-                                behind = static_cast<int>(qMin<size_t>(size_behind, INT_MAX));
-                                if (ahead > 0)
-                                {
-                                    hasCommitsToPush = true;
-                                }
-                            }
-                        }
+                        hasCommitsToPush = true;
                     }
                 }
 
@@ -4474,12 +4582,6 @@ void QGit::listBranchesAndTags()
             }
         }
         emit repositoryStateReply(static_cast<int>(repoState), headCommitId, headCommitMessage);
-
-        GitStrArray remotes_list;
-        if (git_remote_list(remotes_list, repo) == 0)
-        {
-            hasRemotes = remotes_list.value.count > 0;
-        }
 
         try {
             submods = submodulesHelper(repo);
@@ -5958,7 +6060,7 @@ QString QGit::commitInternal(const QString &message, CommitOptions options)
             QString targetRemoteName;
             QString branchShortName;
 
-            if (res == 0)
+            if (res == 0 && remoteName.value.ptr && strcmp(remoteName.value.ptr, ".") != 0)
             {
                 GitBuf upstreamRefName;
                 res = git_branch_upstream_merge(upstreamRefName, repo, localRefName);
@@ -6028,8 +6130,7 @@ QString QGit::commitInternal(const QString &message, CommitOptions options)
 
             if (setUpstreamNeeded && !branchShortName.isEmpty() && !targetRemoteName.isEmpty())
             {
-                QString upstreamTrackingRef = targetRemoteName + "/" + branchShortName;
-                git_branch_set_upstream(head, upstreamTrackingRef.toUtf8().constData());
+                ensureBranchUpstream(repo, head, targetRemoteName, branchShortName);
             }
         }
 
@@ -7174,6 +7275,7 @@ void QGit::push(const QString &remote, const QStringList &branches, PushOptions 
 {
     const bool tags = options.testFlag(PushOption::Tags);
     const bool force = options.testFlag(PushOption::Force);
+    const bool setUpstreamOpt = options.testFlag(PushOption::SetUpstream);
 
     QGitError error;
 
@@ -7192,8 +7294,9 @@ void QGit::push(const QString &remote, const QStringList &branches, PushOptions 
             throw QGitError("git_remote_push", GIT_ERROR_INVALID);
         }
 
+        const bool isAnonymousUrl = remote.contains(QStringLiteral("://")) || remote.contains(QStringLiteral("@"));
         GitRemote libgit2_remote;
-        if (remote.contains(QStringLiteral("://")) || remote.contains(QStringLiteral("@")))
+        if (isAnonymousUrl)
         {
             res = git_remote_create_anonymous(libgit2_remote, repo, remote.toUtf8().constData());
             if (res)
@@ -7210,7 +7313,11 @@ void QGit::push(const QString &remote, const QStringList &branches, PushOptions 
             }
         }
 
-        for(const auto &branch: branches)
+        QStringList refspecList;
+        QList<std::pair<QString, QString>> pushedBranchTargets;
+        pushedBranchTargets.reserve(branches.size());
+
+        for (const auto &branch : branches)
         {
             GitReference ref;
             res = git_branch_lookup(ref, repo, branch.toUtf8().constData(), GIT_BRANCH_LOCAL);
@@ -7219,14 +7326,35 @@ void QGit::push(const QString &remote, const QStringList &branches, PushOptions 
                 throw QGitError("git_branch_lookup", res, tr("Local branch not found!"));
             }
 
-        }
+            const QString localFullRef = QStringLiteral("refs/heads/") + branch;
+            QString targetRemoteRef = localFullRef;
+            QString targetShortBranch = branch;
 
-        QStringList refspecList;
-        for (int i = 0; i < branches.size(); i++)
-        {
-            QString refspec = "refs/heads/" + branches[i] + ":refs/heads/" + branches[i];
-            if (force) refspec.prepend("+");
+            if (!isAnonymousUrl)
+            {
+                GitBuf upRem;
+                if (git_branch_upstream_remote(upRem, repo, localFullRef.toUtf8().constData()) == 0
+                    && upRem.value.ptr
+                    && remote == QString::fromUtf8(upRem.value.ptr))
+                {
+                    GitBuf upMerge;
+                    if (git_branch_upstream_merge(upMerge, repo, localFullRef.toUtf8().constData()) == 0
+                        && upMerge.value.ptr)
+                    {
+                        const QString mergeRef = QString::fromUtf8(upMerge.value.ptr);
+                        if (mergeRef.startsWith(QStringLiteral("refs/heads/")))
+                        {
+                            targetRemoteRef = mergeRef;
+                            targetShortBranch = mergeRef.mid(11);
+                        }
+                    }
+                }
+            }
+
+            QString refspec = localFullRef + QLatin1Char(':') + targetRemoteRef;
+            if (force) refspec.prepend(QLatin1Char('+'));
             refspecList.append(refspec);
+            pushedBranchTargets.append({branch, targetShortBranch});
         }
         if (tags)
         {
@@ -7264,6 +7392,18 @@ void QGit::push(const QString &remote, const QStringList &branches, PushOptions 
                 throw QGitError("git_remote_push", res, pushErr);
             }
             throw QGitError("git_remote_push", res);
+        }
+
+        if (setUpstreamOpt && !isAnonymousUrl)
+        {
+            for (const auto &pushedPair : pushedBranchTargets)
+            {
+                GitReference localRef;
+                if (git_branch_lookup(localRef, repo, pushedPair.first.toUtf8().constData(), GIT_BRANCH_LOCAL) == 0)
+                {
+                    ensureBranchUpstream(repo, localRef, remote, pushedPair.second);
+                }
+            }
         }
 
     } catch(const QGitError &ex) {

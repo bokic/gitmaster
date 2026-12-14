@@ -86,6 +86,16 @@
       </widget>
      </item>
      <item>
+      <widget class="QCheckBox" name="setUpstream_checkBox">
+       <property name="toolTip">
+        <string>Create selected branch(es) on the remote if missing and set upstream tracking (git push -u)</string>
+       </property>
+       <property name="text">
+        <string>Set upstream / create on remote</string>
+       </property>
+      </widget>
+     </item>
+     <item>
       <spacer name="horizontalSpacer">
        <property name="orientation">
         <enum>Qt::Orientation::Horizontal</enum>

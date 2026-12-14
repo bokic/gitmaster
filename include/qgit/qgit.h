@@ -145,9 +145,10 @@ public:
     Q_FLAG(StashOptions)
 
     enum class PushOption : uint32_t {
-        None  = 0,
-        Tags  = 1 << 0,
-        Force = 1 << 1
+        None        = 0,
+        Tags        = 1 << 0,
+        Force       = 1 << 1,
+        SetUpstream = 1 << 2
     };
     Q_DECLARE_FLAGS(PushOptions, PushOption)
     Q_FLAG(PushOptions)
@@ -215,6 +216,7 @@ public:
     bool hasCommitsToPush() const;
     QString currentBranch() const;
     QString currentBranchPushTarget() const;
+    QString branchUpstream(const QString &localBranchName) const;
     QString headCommitId() const;
     QString headCommitMessage() const;
     bool isAncestor(const QString &ancestor, const QString &descendant) const;
